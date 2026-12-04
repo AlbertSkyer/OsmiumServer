@@ -4552,6 +4552,8 @@ var OsmiumSignalingHub = class extends DurableObject {
             relayOnly,
             webController,
             forceEncryption,
+            clientSupportsBoundAuth: msg.boundAuth === true,
+            boundAuth: false,
             authVerified: false,
             versionEvaluated: true,
             versionVerified: true,
@@ -4628,6 +4630,8 @@ var OsmiumSignalingHub = class extends DurableObject {
           session.challengeAt = now;
           session.encryptedKeyExchange = session.forceEncryption === true;
           session.hostWebRtcSupported = msg.webrtcSupported === true;
+          session.boundAuth = session.forceEncryption === true &&
+            session.clientSupportsBoundAuth === true && msg.boundAuth === true;
           this._savePendingSession(session);
           sendJson(client.ws, {
             type: "connect_challenge",
@@ -4639,6 +4643,7 @@ var OsmiumSignalingHub = class extends DurableObject {
             hostChallengeNonce: typeof msg.hostChallengeNonce === "string" ? msg.hostChallengeNonce.slice(0, 256) : "",
             enableEncryption: session.forceEncryption || msg.enableEncryption !== false,
             encryptionRequired: session.forceEncryption === true,
+            boundAuth: session.boundAuth,
             relayOnly: session.relayOnly === true,
             webrtcSupported: msg.webrtcSupported === true,
             ...session.sameAccountAuthSecret ? {
@@ -4678,6 +4683,7 @@ var OsmiumSignalingHub = class extends DurableObject {
             type: "connect_auth",
             sessionId: msg.sessionId,
             clientDeviceId: deviceId,
+            boundAuth: session.boundAuth === true,
             authTag: typeof msg.authTag === "string" ? msg.authTag.slice(0, 512) : ""
           });
           break;
@@ -5032,6 +5038,7 @@ var OsmiumSignalingHub = class extends DurableObject {
             const { country, region, city, isp } = route?.node.geo ?? {};
             const relayNode = route ? {
               label: community.displayNodeId(route.node.node.id),
+              address: route.node.node.ip,
               country, region, city, isp
             } : undefined;
             for (const [role, peerId] of [["client", active.clientId], ["host", active.hostId]]) {
@@ -5040,6 +5047,7 @@ var OsmiumSignalingHub = class extends DurableObject {
               sendJson(peer.ws, {
                 type: "relay_fallback", sessionId: sid, fromDeviceId: deviceId, channel,
                 routeId: route?.routeId ?? "", unavailable: !route,
+                browserProof: Boolean(route?.node.browserProof),
                 code: reason === "account_limit" ? ERR.RATE_LIMITED : undefined,
                 bitrateKbps: route ? community.videoKbps(route.grant) : undefined,
                 relayNode,

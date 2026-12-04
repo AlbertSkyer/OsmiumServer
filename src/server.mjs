@@ -242,6 +242,10 @@ async function bootstrap() {
     const tls = MAIN_TLS_CERT ? { cert: readFileSync(MAIN_TLS_CERT), key: readFileSync(MAIN_TLS_KEY), minVersion: "TLSv1.2" } : null;
     const handleHttp = async (req, res) => {
         try {
+            if (req.url === "/api/community-relay/origin") {
+                const relayIp = proxyTrust.secureRelayTraffic(req) ? extractVerifiedIp(req) : "";
+                return communityRelay.serveControlOrigin(req, res, relayIp);
+            }
             const body = await readNodeRequestBody(req);
             const webReq = buildWebRequest(req, body);
             const webResp = await workerDefault.fetch(webReq, env, execCtx);
@@ -277,7 +281,7 @@ async function bootstrap() {
         socket.on("error", () => {});
         try {
             const relayIp = proxyTrust.secureRelayTraffic(req) ? extractVerifiedIp(req) : "";
-            if (communityRelay.handleUpgrade(req, socket, head, relayIp)) return;
+            if (await communityRelay.handleUpgrade(req, socket, head, relayIp)) return;
             const webReq = buildWebRequest(req, null);
             const webResp = await workerDefault.fetch(webReq, env, execCtx);
 

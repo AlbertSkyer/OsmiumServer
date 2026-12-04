@@ -1,8 +1,9 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, readFileSync, mkdirSync, writeFileSync, renameSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
+import { cpus, freemem, totalmem } from "node:os";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -66,7 +67,9 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
   const rooms = new Map(), keys = new Map();
   const outgoing = new Map();
   const failedUpgrades = new Map();
-  let limitMbps = 0, updatedAt = performance.now(), credit = 0, timer;
+  const ingress = { mbps: 0, credit: 0, updatedAt: performance.now() };
+  const egress = { mbps: 0, credit: 0, updatedAt: ingress.updatedAt };
+  let timer;
   let pendingBytes = 0;
   const wss = new WebSocketServer({
     noServer: true, maxPayload: 128 * 1024, maxFragments: 256, maxBufferedChunks: 1024,
@@ -105,12 +108,19 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
     }
   }
 
-  function refillNode(now) {
-    if (!limitMbps) return Infinity;
-    const bytesPerMs = limitMbps * 125;
-    credit = Math.min(bytesPerMs * burstWindowMs, credit + (now - updatedAt) * bytesPerMs);
-    updatedAt = now;
-    return credit;
+  function refillNode(bucket, now) {
+    if (!bucket.mbps) return Infinity;
+    const bytesPerMs = bucket.mbps * 125;
+    bucket.credit = Math.min(bytesPerMs * burstWindowMs, bucket.credit + (now - bucket.updatedAt) * bytesPerMs);
+    bucket.updatedAt = now;
+    return bucket.credit;
+  }
+
+  function consume(packetSize, quota) {
+    if (ingress.mbps) ingress.credit -= packetSize;
+    if (egress.mbps) egress.credit -= packetSize;
+    if (quota) quota.credit -= packetSize;
+    metrics.inBytes += packetSize;
   }
 
   function refillQuota(quota, now) {
@@ -130,21 +140,23 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
 
   function forward(peer, data, binary, fin) {
     peer.send(data, { binary, fin }, error => {
-      if (binary && !error) metrics.outBytes += data.length;
+      if (!error) metrics.outBytes += data.length;
     });
   }
 
   function flush() {
     timer = undefined;
     const now = performance.now();
-    const bytesPerMs = limitMbps * 125;
-    refillNode(now);
+    refillNode(ingress, now);
+    refillNode(egress, now);
+    const nodeRate = Math.min(ingress.mbps || Infinity, egress.mbps || Infinity) * 125;
     let blocked = 0;
     let nextDelayMs = 5;
     while (outgoing.size > blocked) {
       const [ws, flow] = outgoing.entries().next().value;
-      const quota = flow.room.quota;
-      if (quota && quota.until <= now) {
+      const packet = flow.packets[0];
+      const roomQuota = flow.room.quota;
+      if (roomQuota && roomQuota.until <= now) {
         revoke(flow.routeId);
         continue;
       }
@@ -168,12 +180,12 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
       if (flow.stalledSince && flow.peer.bufferedAmount <= peerResumeBufferBytes) {
         flow.stalledSince = 0;
       }
-      const packet = flow.packets[0];
+      const quota = packet.binary ? roomQuota : null;
       const remaining = packet.data.length - packet.offset;
       const quotaBytesPerMs = quota ? quota.bps / 8000 : Infinity;
       const quotaAvail = refillQuota(quota, now);
-      const nodeAvail = limitMbps ? credit : Infinity;
-      const rate = Math.min(limitMbps ? bytesPerMs : Infinity, quotaBytesPerMs);
+      const nodeAvail = Math.min(ingress.mbps ? ingress.credit : Infinity, egress.mbps ? egress.credit : Infinity);
+      const rate = Math.min(nodeRate, quotaBytesPerMs);
       const maxAtomic = Math.floor(rate * burstWindowMs);
       const avail = Math.floor(Math.min(nodeAvail, quotaAvail));
 
@@ -182,7 +194,7 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
       let size;
       if (packet.offset === 0 && remaining <= maxAtomic) {
         if (avail < remaining) {
-          const waitNode = limitMbps && remaining > nodeAvail ? (remaining - nodeAvail) / bytesPerMs : 0;
+          const waitNode = remaining > nodeAvail ? (remaining - nodeAvail) / nodeRate : 0;
           const waitQuota = quota && remaining > quotaAvail ? (remaining - quotaAvail) / quotaBytesPerMs : 0;
           const neededMs = Math.max(waitNode, waitQuota);
           if (neededMs > 0) nextDelayMs = Math.min(nextDelayMs, neededMs);
@@ -197,7 +209,7 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
         size = Math.min(remaining, avail);
         if (size < minimum || (!packet.binary && size < remaining && rate * burstWindowMs >= remaining)) {
           const target = !packet.binary && rate * burstWindowMs >= remaining ? remaining : minimum;
-          const waitNode = limitMbps && target > nodeAvail ? (target - nodeAvail) / bytesPerMs : 0;
+          const waitNode = target > nodeAvail ? (target - nodeAvail) / nodeRate : 0;
           const waitQuota = quota && target > quotaAvail ? (target - quotaAvail) / quotaBytesPerMs : 0;
           const neededMs = Math.max(waitNode, waitQuota);
           if (neededMs > 0) nextDelayMs = Math.min(nextDelayMs, neededMs);
@@ -212,8 +224,7 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
       const done = end === packet.data.length;
       const slice = packet.offset === 0 && done ? packet.data : packet.data.subarray(packet.offset, end);
       forward(flow.peer, slice, packet.binary, done);
-      if (limitMbps) credit -= size;
-      if (quota) quota.credit -= size;
+      consume(size, quota);
       pendingBytes -= size;
       flow.pendingBytes -= size;
       packet.offset = end;
@@ -228,36 +239,33 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
     }
   }
 
-  function setBandwidth(value) {
-    if (!Number.isSafeInteger(value) || value < 0 || value > 100_000) return false;
-    if (limitMbps !== value) {
-      limitMbps = value;
-      updatedAt = performance.now();
-      credit = value ? value * 125 * burstWindowMs : 0;
-      clearTimeout(timer);
-      flush();
+  function setBandwidth(uploadMbps, downloadMbps) {
+    if (![uploadMbps, downloadMbps].every(value => Number.isSafeInteger(value) && value >= 1 && value <= 100_000)) return false;
+    if (egress.mbps === uploadMbps && ingress.mbps === downloadMbps) return true;
+    const now = performance.now();
+    for (const [bucket, value] of [[ingress, downloadMbps], [egress, uploadMbps]]) {
+      const available = refillNode(bucket, now);
+      bucket.mbps = value;
+      bucket.updatedAt = now;
+      bucket.credit = Math.min(available, value * 125 * burstWindowMs);
     }
+    clearTimeout(timer);
+    flush();
     return true;
   }
 
   function transmit(room, ws, peer, data, binary) {
     const now = performance.now();
-    const quota = room.quota;
-    if (quota && quota.until <= now) return revoke(room.routeId);
-    
-    
-    if (!binary) {
-      return forward(peer, data, false, true);
-    }
+    if (room.quota && room.quota.until <= now) return revoke(room.routeId);
+    const quota = binary ? room.quota : null;
     
     
     if (!outgoing.has(ws) && peer.bufferedAmount <= peerSoftBufferBytes) {
-      const nodeAvail = refillNode(now);
+      const nodeAvail = Math.min(refillNode(ingress, now), refillNode(egress, now));
       const quotaAvail = refillQuota(quota, now);
       if (data.length <= nodeAvail && data.length <= quotaAvail) {
-        if (limitMbps) credit -= data.length;
-        if (quota) quota.credit -= data.length;
-        return forward(peer, data, true, true);
+        consume(data.length, quota);
+        return forward(peer, data, binary, true);
       }
     }
     const flow = outgoing.get(ws) ?? { peer, room, routeId: room.routeId, packets: [], pendingBytes: 0, stalledSince: 0 };
@@ -278,6 +286,7 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
     rooms.delete(routeId);
     if (keys.get(room.key) === routeId) keys.delete(room.key);
     if (room.paired) unpaired(room);
+    room.pendingBrowser?.terminate();
     for (const ws of Object.values(room.peers)) {
       discard(ws);
       ws.terminate();
@@ -324,8 +333,9 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
 
   function authorize(routeId) {
     const room = rooms.get(routeId);
-    if (!ready() || !room || room.paired || Date.now() >= room.expires ||
-        !["client", "host"].every(role => room.peers[role]?.readyState === WebSocket.OPEN)) return;
+    if (!ready() || !room || room.paired || Date.now() >= room.expires) return;
+    room.approved = true;
+    if (!["client", "host"].every(role => room.peers[role]?.readyState === WebSocket.OPEN)) return;
     room.paired = true;
     paired(room);
     const control = JSON.stringify({ type: "relay_peer_ready", routeId, sessionId: room.sid, channel: room.channel,
@@ -351,29 +361,53 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
     const protocols = req.headers["sec-websocket-protocol"];
     const browserToken = !req.headers.authorization && role === "client" && typeof protocols === "string"
       ? protocols.match(/^osmium-relay-v2,\s*relay-auth\.([a-f0-9]{64})$/)?.[1] : undefined;
+    const browserProof = !req.headers.authorization && role === "client" && typeof protocols === "string"
+      ? protocols.match(/^osmium-relay-v2,\s*relay-proof\.([a-f0-9]{64})$/)?.[1] : undefined;
     const token = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] || browserToken;
-    if (!channel || !room || !["client", "host"].includes(role) || !token ||
-        !securelyEquals(sha256(token), room.tokens[role])) return deny();
+    if (!channel || !room || !["client", "host"].includes(role)) return deny();
+    if (browserProof) {
+      if (!room.webController || room.pendingBrowser || !securelyEquals(browserProof, room.tokens.client)) return deny();
+    } else if (!token || !securelyEquals(sha256(token), room.tokens[role])) return deny();
     if (room.channel !== channel || room.sid !== url.searchParams.get("sessionId") ||
         now >= room.expires) return deny();
     wss.handleUpgrade(req, socket, head, ws => {
       socket.setNoDelay?.(true);
       socket.setKeepAlive?.(true, 15_000);
-      delete room.tokens[role];
-      room.peers[role] = ws;
-      room.flow[role] = room.webController !== true && url.searchParams.get("flow") === "1";
-      ws.on("error", () => revoke(room.routeId));
-      ws.on("close", () => revoke(room.routeId));
       const other = role === "host" ? "client" : "host";
       const proof = room.proofs[role];
-      delete room.proofs[role];
+      const consumeTicket = () => {
+        delete room.tokens[role];
+        delete room.proofs[role];
+        room.peers[role] = ws;
+        room.flow[role] = room.webController !== true && url.searchParams.get("flow") === "1";
+        if (room.approved) authorize(room.routeId);
+      };
+      const cleanup = () => {
+        if (room.pendingBrowser === ws) room.pendingBrowser = null;
+        if (room.peers[role] === ws) revoke(room.routeId);
+      };
+      if (browserProof) room.pendingBrowser = ws;
+      else consumeTicket();
+      ws.on("error", cleanup);
+      ws.on("close", cleanup);
       ws.send(JSON.stringify({ type: "relay_auth_challenge", routeId: room.routeId, proof }));
       ws.on("message", (data, binary) => {
+        if (room.pendingBrowser === ws) {
+          let admission;
+          try {
+            if (!binary && data.length <= 128) admission = JSON.parse(data.toString());
+          } catch {}
+          if (!ready() || Date.now() >= room.expires ||
+              admission?.type !== "relay_admission" || !hex(admission.token) ||
+              !securelyEquals(sha256(admission.token), room.tokens.client)) return ws.terminate();
+          room.pendingBrowser = null;
+          consumeTicket();
+          return;
+        }
         if (!room.paired) return;
         const peer = room.peers[other];
         if (binary) {
           if (!encryptedBatch(data)) return revoke(room.routeId);
-          metrics.inBytes += data.length;
         }
         if (peer?.readyState !== WebSocket.OPEN) return;
         if (peer.bufferedAmount > peerHardBufferBytes) return revoke(room.routeId);
@@ -387,7 +421,9 @@ export function createDataPlane({ ready, metrics, paired, unpaired, requireQuota
     });
   }
 
-  return { prepare, authorize, revoke, upgrade, rooms, setBandwidth, renewQuotas, get limitMbps() { return limitMbps; }, close() {
+  return { prepare, authorize, revoke, upgrade, rooms, setBandwidth, renewQuotas, bandwidthLimits() {
+    return { limitMbps: Math.min(ingress.mbps, egress.mbps), uploadLimitMbps: egress.mbps, downloadLimitMbps: ingress.mbps };
+  }, close() {
     clearTimeout(timer);
     for (const id of rooms.keys()) revoke(id);
     wss.close();
@@ -433,19 +469,87 @@ async function measure({ url, region, isp }) {
   return { region, isp, latencyMs: Math.max(1, latencyMs), mbps: bytes * 8 / Math.max(1, performance.now() - download) / 1000 };
 }
 
+function controlOriginKey(credential, purpose, { id, stamp, nonce, version = "1" }) {
+  const context = JSON.stringify([`osmium-relay-origin-v${version}`, id, stamp, nonce]);
+  const key = version === "2"
+    ? createHmac("sha256", Buffer.from(credential, "hex")).update("osmium-relay-origin-key-v2").digest()
+    : Buffer.from(sha256(credential), "hex");
+  return createHmac("sha256", key).update(purpose).update("\0")
+    .update(context).digest();
+}
+
+function openControlOrigin(credential, request, reply) {
+  if (typeof reply?.iv !== "string" || reply.iv.length !== 16 ||
+      typeof reply.tag !== "string" || reply.tag.length !== 24 ||
+      typeof reply.data !== "string" || reply.data.length > 20_000) throw new Error("Invalid relay origin response");
+  const decipher = createDecipheriv("aes-256-gcm", controlOriginKey(credential, "response", request),
+    Buffer.from(reply.iv, "base64"));
+  decipher.setAuthTag(Buffer.from(reply.tag, "base64"));
+  const route = JSON.parse(Buffer.concat([decipher.update(Buffer.from(reply.data, "base64")), decipher.final()]));
+  if (isIP(route.address) !== 4 || !isPublicProbeHost(route.address) ||
+      !Number.isInteger(route.port) || route.port < 1 || route.port > 65535 ||
+      typeof route.ca !== "string" || route.ca.length > 12_000 ||
+      !Number.isSafeInteger(route.expiresAt) || route.expiresAt <= Date.now()) throw new Error("Invalid relay origin route");
+  return route;
+}
+
+async function discoverControlOrigin(url, id, credential, version = "2") {
+  const request = { id, stamp: String(Date.now()), nonce: randomBytes(16).toString("hex"), version };
+  const response = await fetch(url, {
+    method: "POST", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(6_000),
+    headers: { "X-Osmium-Node-Id": id, "X-Osmium-Origin-Time": request.stamp,
+      "X-Osmium-Origin-Nonce": request.nonce,
+      "X-Osmium-Origin-Version": version,
+      "X-Osmium-Origin-Proof": controlOriginKey(credential, "request", request).toString("hex") }
+  });
+  if (version === "2" && response.status === 403) {
+    await response.body?.cancel();
+    return discoverControlOrigin(url, id, credential, "1");
+  }
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
+    throw new Error("Relay origin discovery failed");
+  }
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of response.body) {
+    bytes += chunk.length;
+    if (bytes > 22_000) throw new Error("Relay origin response too large");
+    chunks.push(chunk);
+  }
+  const reply = JSON.parse(Buffer.concat(chunks));
+  return { route: openControlOrigin(credential, request, reply), request, reply };
+}
+
+function cpuTicks() {
+  let total = 0, idle = 0;
+  for (const { times } of cpus()) {
+    total += times.user + times.nice + times.sys + times.idle + times.irq;
+    idle += times.idle;
+  }
+  return { total, idle };
+}
+
+const percent = fraction => Math.round(Math.max(0, Math.min(1, fraction)) * 1000) / 10;
+
 function startNode(env) {
   const main = new URL("/internal/community-relay", env.RELAY_MAIN_ORIGIN);
   if (main.protocol !== "https:" || main.username || main.password) throw new Error("RELAY_MAIN_ORIGIN must use HTTPS");
+  if (isIP(main.hostname.replace(/^\[|\]$/g, ""))) throw new Error("RELAY_MAIN_ORIGIN must use a hostname");
+  const discoveryUrl = new URL("/api/community-relay/origin", main);
   main.protocol = "wss:";
   const config = env.RELAY_CONFIG_FILE
     ? JSON.parse(readFileSync(env.RELAY_CONFIG_FILE, "utf8").replace(/^\uFEFF/, "")) : {};
   const node = {
     id: env.RELAY_NODE_ID ?? config.id, name: env.RELAY_NODE_NAME ?? config.name,
     ip: env.RELAY_PUBLIC_IP ?? config.ip,
+    hostname: env.RELAY_NODE_HOSTNAME ?? config.hostname,
+    ddns: (env.RELAY_NODE_DDNS ?? config.ddns) === "true" || (env.RELAY_NODE_DDNS ?? config.ddns) === true,
     managementPort: Number(env.RELAY_MANAGEMENT_PORT ?? config.managementPort),
     userPort: Number(env.RELAY_USER_PORT ?? config.userPort)
   };
-  if (!/^[0-9a-f-]{36}$/.test(node.id ?? "") || !node.name || isIP(node.ip) !== 4 ||
+  if (!/^[0-9a-f-]{36}$/.test(node.id ?? "") || !node.name ||
+      (node.hostname ? !/^[a-z0-9.-]{1,253}$/.test(node.hostname) : node.ddns || isIP(node.ip) !== 4) ||
       ![node.managementPort, node.userPort].every(p => Number.isInteger(p) && p > 0 && p <= 65535) ||
       node.managementPort === node.userPort) throw new Error("Invalid node identity or ports");
 
@@ -457,6 +561,12 @@ function startNode(env) {
   try { password = readFileSync(credentialFile, "utf8").trim(); }
   catch (err) { if (err.code !== "ENOENT") throw err; password = env.RELAY_NODE_PASSWORD ?? config.password; }
   if (!hex(password)) throw new Error("A 64-character node password is required");
+  const originCache = resolve(data, "control-origin.json");
+  let controlOrigin;
+  try {
+    const { request, reply } = JSON.parse(readFileSync(originCache, "utf8"));
+    if (request.id === node.id) controlOrigin = openControlOrigin(password, request, reply);
+  } catch {}
   const managementSecret = randomBytes(32).toString("hex");
   const bootId = randomUUID();
 
@@ -465,7 +575,7 @@ function startNode(env) {
   const addUser = db.prepare("INSERT OR IGNORE INTO connected_users VALUES(?,?)");
   const countUsers = db.prepare("SELECT count(*) AS count FROM connected_users WHERE period=?");
   const active = new Map(), metrics = { inBytes: 0, outBytes: 0 };
-  let control, verified = false, lastAck = 0, nonce, proof, listenersReady, stopping = false;
+  let control, verified = false, lastAck = 0, nonce, proof, listenersReady, stopping = false, publicIp;
   const plane = createDataPlane({
     requireQuota: true,
     ready: () => verified && Date.now() - lastAck < 10_000,
@@ -537,7 +647,7 @@ function startNode(env) {
       const msg = JSON.parse(Buffer.concat(chunks).toString());
       let reply;
       if (msg.type === "rotate") {
-        if (msg.id !== node.id || msg.ip !== node.ip || msg.managementPort !== node.managementPort || !hex(msg.password)) {
+        if (msg.id !== node.id || msg.ip !== publicIp || msg.managementPort !== node.managementPort || !hex(msg.password)) {
           return res.writeHead(400).end();
         }
         writeFileSync(`${credentialFile}.tmp`, msg.password + "\n", { mode: 0o600 });
@@ -571,20 +681,64 @@ function startNode(env) {
     }
   }
 
-  function connect() {
+  let refreshOrigin = false;
+  let lastDiscoveryWarning = 0;
+  let reconnectAttempts = 0;
+  function retryConnect(delay = 1000) {
+    if (node.ddns) delay = Math.max(delay, Math.min(30_000, 1000 * 2 ** Math.min(5, reconnectAttempts++)));
+    if (!stopping) setTimeout(() => void connect(), delay + Math.random() * 1000);
+  }
+
+  async function connect() {
     if (stopping) return;
-    const ws = new WebSocket(main, { handshakeTimeout: 5000, maxPayload: 128 * 1024, perMessageDeflate: false,
-      headers: {
-        Authorization: `Bearer ${password}`, "X-Osmium-Node-Id": node.id, "X-Osmium-Node-IP": node.ip,
-        "X-Osmium-Node-Name": Buffer.from(node.name.normalize("NFC").trim()).toString("base64url"),
-        "X-Osmium-Management-Port": node.managementPort.toString(), "X-Osmium-User-Port": node.userPort.toString(),
-        "X-Osmium-Bandwidth-Limit": "1", "X-Osmium-Account-Quota": "1", "X-Osmium-Browser-Relay": "1"
+    if (refreshOrigin || !controlOrigin || controlOrigin.expiresAt <= Date.now()) {
+      try {
+        const { route, request, reply } = await discoverControlOrigin(discoveryUrl, node.id, password);
+        if (stopping) return;
+        controlOrigin = route;
+        refreshOrigin = false;
+        const pending = originCache + ".pending";
+        try {
+          writeFileSync(pending, JSON.stringify({ request, reply }), { mode: 0o600 });
+          renameSync(pending, originCache);
+        } catch { console.warn("[community-relay] Control origin cache unavailable"); }
+      } catch {
+        if (Date.now() - lastDiscoveryWarning >= 30_000) {
+          lastDiscoveryWarning = Date.now();
+          console.warn("[community-relay] Control origin discovery unavailable");
+        }
       }
-    });
+    }
+    if (stopping) return;
+    if (!controlOrigin || controlOrigin.expiresAt <= Date.now()) return retryConnect(3000);
+    const { address, port, ca } = controlOrigin;
+    const endpoint = new URL(main);
+    endpoint.port = String(port);
+    let ws;
+    try {
+      ws = new WebSocket(endpoint, { handshakeTimeout: 5000, maxPayload: 128 * 1024, perMessageDeflate: false,
+        ca: ca || undefined,
+        lookup(_hostname, options, callback) {
+          if (options.all) callback(null, [{ address, family: 4 }]);
+          else callback(null, address, 4);
+        },
+        headers: {
+          Authorization: `Bearer ${password}`, "X-Osmium-Node-Id": node.id,
+          ...(node.hostname ? { "X-Osmium-Node-Host": node.hostname } : { "X-Osmium-Node-IP": node.ip }),
+          "X-Osmium-Node-Name": Buffer.from(node.name.normalize("NFC").trim()).toString("base64url"),
+          "X-Osmium-Management-Port": node.managementPort.toString(), "X-Osmium-User-Port": node.userPort.toString(),
+          "X-Osmium-Bandwidth-Limit": "2", "X-Osmium-Account-Quota": "1", "X-Osmium-Browser-Relay": "1",
+          "X-Osmium-Origin-Version": "2", "X-Osmium-Browser-Proof": "1"
+        }
+      });
+    } catch {
+      refreshOrigin = true;
+      return retryConnect(3000);
+    }
     control = ws;
     let sequence = 0, lastAckSeq = 0, pingMs = 0, heartbeat, speedRetry, byteIn = 0, byteOut = 0, probes;
     const heartbeatSentAt = new Map();
-    let lastSample = performance.now(), lastPrune = "";
+    let lastSample = performance.now(), lastPrune = "", lastCpu = cpuTicks();
     const beat = () => {
       const current = date(), elapsed = Math.max(1, performance.now() - lastSample);
       if (current !== lastPrune) {
@@ -593,7 +747,12 @@ function startNode(env) {
       }
       heartbeatSentAt.set(++sequence, performance.now());
       heartbeatSentAt.delete(sequence - 12);
-      send(ws, { type: "heartbeat", seq: sequence, bootId, pingMs, ...metrics, limitMbps: plane.limitMbps,
+      const cpu = cpuTicks(), elapsedTicks = cpu.total - lastCpu.total;
+      const cpuPercent = elapsedTicks > 0 && cpu.idle >= lastCpu.idle ? percent(1 - (cpu.idle - lastCpu.idle) / elapsedTicks) : null;
+      lastCpu = cpu;
+      const memory = totalmem();
+      send(ws, { type: "heartbeat", seq: sequence, bootId, pingMs, ...metrics, ...plane.bandwidthLimits(),
+        cpuPercent, memoryPercent: memory > 0 ? percent(1 - freemem() / memory) : null,
         inBps: Math.round((metrics.inBytes - byteIn) * 8000 / elapsed),
         outBps: Math.round((metrics.outBytes - byteOut) * 8000 / elapsed),
         activeUsers: active.size, dailyUsers: countUsers.get(current).count, monthlyUsers: countUsers.get(current.slice(0, 7)).count });
@@ -608,12 +767,14 @@ function startNode(env) {
     const handshake = setTimeout(() => ws.terminate(), 18_000);
     ws.on("error", () => {});
     ws.on("close", () => {
+      refreshOrigin = !verified && (!node.ddns || reconnectAttempts % 3 === 2);
       verified = false;
+      publicIp = undefined;
       for (const id of plane.rooms.keys()) plane.revoke(id);
       clearTimeout(handshake);
       clearTimeout(speedRetry);
       clearInterval(heartbeat);
-      if (!stopping) setTimeout(connect, 1_000 + Math.random() * 1000);
+      retryConnect();
     });
     ws.on("message", async (raw, binary) => {
       if (binary || stopping) return;
@@ -622,10 +783,12 @@ function startNode(env) {
         switch (msg.type) {
           case "registered":
             if (!hex(msg.nonce) || !hex(msg.proof) || msg.managementPort !== node.managementPort ||
-                msg.userPort !== node.userPort || !plane.setBandwidth(msg.limitMbps ?? 0)) return ws.terminate();
+                msg.userPort !== node.userPort || isIP(msg.publicIp) !== 4 || (!node.hostname && msg.publicIp !== node.ip) ||
+                !plane.setBandwidth(msg.uploadLimitMbps, msg.downloadLimitMbps)) return ws.terminate();
+            publicIp = msg.publicIp;
             nonce = msg.nonce;
             proof = msg.proof;
-            probes = readProbes(msg.probes, main.hostname, node.ip);
+            probes = readProbes(msg.probes, main.hostname, publicIp);
             listenersReady ??= Promise.all([
               listen(management, node.managementPort, "127.0.0.1"),
               listen(user, node.userPort, "0.0.0.0")
@@ -638,6 +801,7 @@ function startNode(env) {
             nonce = proof = null;
             clearTimeout(handshake);
             verified = true;
+            reconnectAttempts = 0;
             lastAck = Date.now();
             beat();
             heartbeat = setInterval(beat, 1000);
@@ -653,8 +817,8 @@ function startNode(env) {
             }
             break;
           case "bandwidth_limit":
-            if (!plane.setBandwidth(msg.limitMbps)) return ws.terminate();
-            send(ws, { type: "bandwidth_applied", limitMbps: plane.limitMbps });
+            if (!plane.setBandwidth(msg.uploadLimitMbps, msg.downloadLimitMbps)) return ws.terminate();
+            send(ws, { type: "bandwidth_applied", ...plane.bandwidthLimits() });
             break;
           case "prepare": {
             const proofs = plane.prepare(msg, heartbeatSentAt.get(msg.quotaSeq) + quotaLeaseMs);
@@ -708,7 +872,7 @@ function startNode(env) {
   }
   process.once("SIGINT", () => stop(0));
   process.once("SIGTERM", () => stop(0));
-  connect();
+  void connect();
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -1,3 +1,6 @@
+import { createCipheriv, createDecipheriv } from "node:crypto";
+import { readFileSync } from "node:fs";
+
 export function createRelaySecurity(dependencies) {
   const {
     WebSocket,
@@ -10,8 +13,10 @@ export function createRelaySecurity(dependencies) {
     isIP,
     randomBytes,
     randomUUID,
+    relayHostname,
     roles,
-    timingSafeEqual
+    timingSafeEqual,
+    validBandwidth
   } = dependencies;
 
   const HEARTBEAT_TIMEOUT = 10_000;
@@ -42,7 +47,7 @@ export function createRelaySecurity(dependencies) {
     const [a, b, c] = ip.split(".").map(Number);
     return a > 0 && a < 224 && a !== 10 && a !== 127 &&
       !(a === 100 && b >= 64 && b <= 127) && !(a === 169 && b === 254) &&
-      !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && [0, 168].includes(b)) &&
+      !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && (b === 168 || b === 0 && [0, 2].includes(c))) &&
       !(a === 192 && b === 88 && c === 99) && !(a === 198 && [18, 19].includes(b)) &&
       !(a === 198 && b === 51 && c === 100) && !(a === 203 && b === 0 && c === 113);
   }
@@ -55,7 +60,37 @@ export function createRelaySecurity(dependencies) {
     return bufA.byteLength === 32 && bufB.byteLength === 32 && timingSafeEqual(bufA, bufB);
   }
 
+  function originWrappingKey(maskKey, id, credential) {
+    return createHmac("sha256", maskKey).update(JSON.stringify(["osmium-relay-wrap-v2", id, credential])).digest();
+  }
+
+  function sealOriginKey(maskKey, id, password) {
+    const secret = createHmac("sha256", Buffer.from(password, "hex")).update("osmium-relay-origin-key-v2").digest();
+    try {
+      const iv = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", originWrappingKey(maskKey, id, digest(password)), iv);
+      const encrypted = Buffer.concat([cipher.update(secret), cipher.final()]);
+      return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64");
+    } finally {
+      secret.fill(0);
+    }
+  }
+
+  function unsealOriginKey(maskKey, id, credential, encoded) {
+    if (!credential || typeof encoded !== "string") return null;
+    try {
+      const sealed = Buffer.from(encoded, "base64");
+      if (sealed.length !== 60) return null;
+      const decipher = createDecipheriv("aes-256-gcm", originWrappingKey(maskKey, id, credential), sealed.subarray(0, 12));
+      decipher.setAuthTag(sealed.subarray(12, 28));
+      return Buffer.concat([decipher.update(sealed.subarray(28)), decipher.final()]);
+    } catch {
+      return null;
+    }
+  }
+
   async function checkReachability(node, nonce, proof) {
+    if (!isPublicIPv4(node.ip)) return false;
     return new Promise(resolve => {
       let settled = false;
       const done = value => {
@@ -65,7 +100,8 @@ export function createRelaySecurity(dependencies) {
       };
       const req = https.get({
         hostname: node.ip, port: node.user_port, path: `/community-probe/${nonce}`,
-        agent: false, minVersion: "TLSv1.2", headers: { Connection: "close" },
+        servername: node.hostname ?? undefined, agent: false, minVersion: "TLSv1.2",
+        headers: { Connection: "close", ...(node.hostname && { Host: `${node.hostname}:${node.user_port}` }) },
         signal: AbortSignal.timeout(4_000)
       }, res => {
         const actual = res.headers["x-osmium-proof"];
@@ -101,6 +137,58 @@ export function createRelaySecurity(dependencies) {
   }
 
   const methods = {
+    serveControlOrigin(req, res, sourceIp) {
+      const respond = (status, data) => {
+        res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "private, no-store" });
+        res.end(data === undefined ? undefined : JSON.stringify(data));
+      };
+      if (req.method !== "POST") return respond(405);
+      if (req.headers["transfer-encoding"] ||
+          (req.headers["content-length"] && req.headers["content-length"] !== "0")) return respond(400);
+      const now = this.clock();
+      const ip = ipv4(sourceIp);
+      if (!isIP(ip)) return respond(403);
+      if (!allowUpgradeAttempt(`origin:${ip}`, now)) return respond(429);
+      const id = req.headers["x-osmium-node-id"];
+      const stamp = req.headers["x-osmium-origin-time"];
+      const nonce = req.headers["x-osmium-origin-nonce"];
+      const proof = req.headers["x-osmium-origin-proof"];
+      if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id) ||
+          typeof stamp !== "string" || !/^\d{13}$/.test(stamp) || Math.abs(now - Number(stamp)) > 60_000 ||
+          typeof nonce !== "string" || !/^[a-f0-9]{32}$/.test(nonce) || typeof proof !== "string") return respond(403);
+      const version = req.headers["x-osmium-origin-version"] ?? "1";
+      if (!["1", "2"].includes(version)) return respond(403);
+      const node = this.db.prepare("SELECT credential,pending,origin_key,pending_origin_key FROM community_nodes WHERE id=?").get(id);
+      if (!node) return respond(403);
+      if (version === "1" && node.origin_key) return respond(403);
+      const context = JSON.stringify([`osmium-relay-origin-v${version}`, id, stamp, nonce]);
+      const keyFor = (key, purpose) => createHmac("sha256", key).update(purpose).update("\0")
+        .update(context).digest();
+      const keys = version === "2"
+        ? [unsealOriginKey(this.maskKey, id, node.credential, node.origin_key),
+          unsealOriginKey(this.maskKey, id, node.pending, node.pending_origin_key)]
+        : [node.credential, node.pending].filter(Boolean).map(key => Buffer.from(key, "hex"));
+      const credential = keys.find(key =>
+        key && equals(proof, keyFor(key, "request").toString("hex")));
+      try {
+        if (!credential) return respond(403);
+        if (!this.controlOriginFile) return respond(503);
+        const { address, port = 443, ca = "" } = JSON.parse(readFileSync(this.controlOriginFile, "utf8"));
+        if (!isPublicIPv4(address) || !Number.isInteger(port) || port < 1 || port > 65535 ||
+            typeof ca !== "string" || ca.length > 12_000) return respond(503);
+        const iv = randomBytes(12);
+        const cipher = createCipheriv("aes-256-gcm", keyFor(credential, "response"), iv);
+        const payload = JSON.stringify({ address, port, ca, expiresAt: now + 86_400_000 });
+        const sealed = Buffer.concat([cipher.update(payload), cipher.final()]);
+        return respond(200, { iv: iv.toString("base64"), data: sealed.toString("base64"),
+          tag: cipher.getAuthTag().toString("base64") });
+      } catch {
+        return respond(503);
+      } finally {
+        for (const key of keys) key?.fill(0);
+      }
+    },
+
     canReserveRoute(state) {
       return this.available(state, this.clock()) && state.sessions.size + state.reservations.size < 500;
     },
@@ -151,26 +239,38 @@ export function createRelaySecurity(dependencies) {
       return removed;
     },
 
-    create(owner, { name, ip, managementPort, userPort }) {
+    async create(owner, { name, ip, ddns = false, managementPort, userPort, uploadLimitMbps, downloadLimitMbps }) {
       const now = this.clock();
       this.pruneUnconnectedNodes(now);
       name = typeof name === "string" ? name.normalize("NFC").trim() : "";
+      ip = typeof ip === "string" ? ip.trim() : "";
+      const hostname = isPublicIPv4(ip) ? null : relayHostname(ip);
       if (!name || [...name].length > 48 || /[\p{Cc}\p{Bidi_Control}]/u.test(name) ||
-          !isPublicIPv4(ip) || ![managementPort, userPort].every(p => Number.isInteger(p) && p > 0 && p <= 65535) ||
+          (!hostname && !isPublicIPv4(ip)) || typeof ddns !== "boolean" || (ddns && !hostname) ||
+          !validBandwidth(uploadLimitMbps) || !validBandwidth(downloadLimitMbps) ||
+          ![managementPort, userPort].every(p => Number.isInteger(p) && p > 0 && p <= 65535) ||
           managementPort === userPort) return null;
+      if (hostname) {
+        const record = await this.resolveHostname(hostname);
+        if (!record) return null;
+        ip = record.ip;
+      }
       if (this.db.prepare("SELECT count(*) AS total FROM community_nodes WHERE owner=?").get(owner).total >= 20) return null;
       const id = randomUUID(), password = secret();
       const inserted = this.db.prepare(`INSERT INTO community_nodes
-        (id, owner, name, name_key, ip, management_port, user_port, credential, pending, rotated, created_at, first_online_at)
-        VALUES(?,?,?,?,?,?,?,?,NULL,?,?,NULL)
+        (id, owner, name, name_key, ip, management_port, user_port, credential, rotated, created_at,
+          hostname, ddns, bandwidth_limit_mbps, upload_limit_mbps, download_limit_mbps, origin_key)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT DO NOTHING`).run(id, owner, name, name.normalize("NFKC").toLowerCase(), ip,
-          managementPort, userPort, digest(password), now, now);
+          managementPort, userPort, digest(password), now, now, hostname, Number(ddns),
+          Math.min(uploadLimitMbps, downloadLimitMbps), uploadLimitMbps, downloadLimitMbps,
+          sealOriginKey(this.maskKey, id, password));
       if (!inserted.changes) return null;
       this.audit(owner, "node_created", id);
-      return { id, name, ip, managementPort, userPort, password };
+      return { id, name, ...(hostname ? { hostname, ddns } : { ip }), managementPort, userPort, password };
     },
 
-    handleUpgrade(req, socket, head, sourceIp) {
+    async handleUpgrade(req, socket, head, sourceIp) {
       if (req.url !== relaySocketPath) return false;
       socket.on("error", () => {});
       const reject = (status = "403 Forbidden") => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
@@ -182,13 +282,17 @@ export function createRelaySecurity(dependencies) {
       this.pruneUnconnectedNodes(now);
       const id = req.headers["x-osmium-node-id"];
       const password = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
-      const bandwidthSupported = req.headers["x-osmium-bandwidth-limit"] === "1";
+      const bandwidthVersion = req.headers["x-osmium-bandwidth-limit"];
       const quotaSupported = req.headers["x-osmium-account-quota"] === "1";
       const browserRelay = req.headers["x-osmium-browser-relay"] === "1";
-      const node = typeof id === "string" && id.length === 36 && password &&
-        this.db.prepare("SELECT * FROM community_nodes WHERE id=?").get(id);
-      if (!this.probes.length || !quotaSupported || !node || node.bandwidth_limit_mbps && !bandwidthSupported ||
-          ipv4(sourceIp) !== node.ip || req.headers["x-osmium-node-ip"] !== node.ip ||
+      const browserProof = req.headers["x-osmium-browser-proof"] === "1";
+      const readNode = this.db.prepare("SELECT * FROM community_nodes WHERE id=?");
+      let node = typeof id === "string" && id.length === 36 && password && readNode.get(id);
+      const ip = ipv4(sourceIp);
+      if (!this.probes.length || !quotaSupported || !node || !["1", "2"].includes(bandwidthVersion) || !isPublicIPv4(ip) ||
+          (node.hostname
+            ? bandwidthVersion !== "2" || req.headers["x-osmium-node-host"] !== node.hostname || (!node.ddns && ip !== node.ip)
+            : ip !== node.ip || req.headers["x-osmium-node-ip"] !== node.ip) ||
           req.headers["x-osmium-node-name"] !== Buffer.from(node.name).toString("base64url") ||
           req.headers["x-osmium-management-port"] !== String(node.management_port) ||
           req.headers["x-osmium-user-port"] !== String(node.user_port)) {
@@ -196,43 +300,94 @@ export function createRelaySecurity(dependencies) {
         return true;
       }
       const presented = digest(password);
+      const authentic = row => row && (equals(presented, row.credential) || equals(presented, row.pending));
+      if (!authentic(node)) {
+        reject();
+        return true;
+      }
+      let dnsRecord;
+      if (node.hostname) {
+        dnsRecord = await this.resolveHostname(node.hostname);
+        node = readNode.get(id);
+        if (socket.destroyed) return true;
+        if (dnsRecord?.ip !== ip || !authentic(node) || this.stopping) {
+          reject();
+          return true;
+        }
+      }
       const previous = this.nodes.get(id);
-      if (previous?.ws.readyState === WebSocket.OPEN) {
+      if (this.pendingNodes.has(id) ||
+          previous?.ws.readyState === WebSocket.OPEN && (!node.ddns || previous.node.ip === ip)) {
         reject();
         return true;
       }
-      if (equals(presented, node.pending)) {
-        node.credential = presented;
-        node.pending = null;
-        node.rotated = this.clock();
-        this.db.prepare("UPDATE community_nodes SET credential=?,pending=NULL,rotated=? WHERE id=?").run(presented, node.rotated, id);
-        this.audit(node.owner, "credential_rotated", id);
-      } else if (!equals(presented, node.credential)) {
-        reject();
-        return true;
-      }
-      this.wss.handleUpgrade(req, socket, head, ws => this.register(node, ws, previous, bandwidthSupported, browserRelay));
+      const originKey = req.headers["x-osmium-origin-version"] === "2" ? sealOriginKey(this.maskKey, id, password) : null;
+      node.ip = ip;
+      this.wss.handleUpgrade(req, socket, head,
+        ws => this.register(node, ws, previous, bandwidthVersion, browserRelay, presented, dnsRecord, originKey, browserProof));
       return true;
     },
 
-    register(node, ws, previous, bandwidthSupported = false, browserRelay = false) {
+    bandwidthLimits(node) {
+      return { limitMbps: node.bandwidth_limit_mbps,
+        uploadLimitMbps: node.upload_limit_mbps, downloadLimitMbps: node.download_limit_mbps };
+    },
+
+    acknowledgeBandwidth(state, msg) {
+      const node = state.node;
+      const applied = state.bandwidthVersion === "2"
+        ? msg.uploadLimitMbps === node.upload_limit_mbps && msg.downloadLimitMbps === node.download_limit_mbps
+        : msg.limitMbps === node.bandwidth_limit_mbps;
+      if (applied) {
+        state.bandwidthApplied = true;
+        state.bandwidthSentAt = null;
+      }
+      return applied;
+    },
+
+    scheduleDnsCheck(state, record) {
+      const ceiling = state.node.ddns ? 60 : 300;
+      const seconds = record ? Math.max(1, Math.min(ceiling, record.ttl || 1)) : 5 + Math.random() * 5;
       const now = this.clock();
-      const state = previous ?? {
-        node, online: false, sessions: new Set(), reservations: new Set(),
+      state.dnsValidUntil = now + seconds * 1000;
+      state.dnsCheckAt = now + seconds * (record ? 800 : 1000);
+    },
+
+    refreshDns(state) {
+      const { ws, node } = state;
+      state.dnsCheckAt = Infinity;
+      void this.resolveHostname(node.hostname).then(record => {
+        if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        state.dnsMatches = record?.ip === node.ip;
+        this.scheduleDnsCheck(state, record);
+        this.drainQueue();
+      }).catch(() => {
+        if (state.ws !== ws) return;
+        state.dnsMatches = false;
+        this.scheduleDnsCheck(state, null);
+      });
+    },
+
+    register(node, ws, previous, bandwidthVersion, browserRelay, presented, dnsRecord, originKey, browserProof) {
+      const now = this.clock();
+      const state = {
+        node, ws, last: now, verified: false, speedReady: false, speed: [], online: false,
+        sessions: new Set(), reservations: new Set(),
         quotaGrants: new Set(), metrics: {},
-        geo: this.geo(node.ip)
+        geo: this.geo(node.ip), lastTraffic: previous?.lastTraffic,
+        rotation: node.pending ? previous?.rotation : null, lastSeq: -1,
+        browserRelay, browserProof, bandwidthVersion, bandwidthApplied: false, bandwidthSentAt: null, dnsMatches: true
       };
-      Object.assign(state, { node, ws, last: now, verified: false, speedReady: false, speed: [],
-        rotation: node.pending ? state.rotation : null, lastSeq: -1,
-        browserRelay, bandwidthSupported, appliedLimitMbps: bandwidthSupported ? null : 0, bandwidthSentAt: null });
-      this.nodes.set(node.id, state);
+      if (node.hostname) this.scheduleDnsCheck(state, dnsRecord);
+      this.pendingNodes.set(node.id, ws);
       const nonce = secret(), proof = secret();
       const deadline = setTimeout(() => { if (!state.verified && state.ws === ws) ws.terminate(); }, 15_000).unref();
       ws.on("error", () => {});
       ws.on("close", () => {
         clearTimeout(deadline);
+        if (this.pendingNodes.get(node.id) === ws) this.pendingNodes.delete(node.id);
         for (const pending of this.inFlight.values()) if (pending.ws === ws) pending.finish(false);
-        if (!this.stopping && state.ws === ws && state.online) {
+        if (!this.stopping && this.nodes.get(node.id) === state && state.online) {
           try { this.offline(state); } catch { console.error("[community-relay] Node disconnect handling failed"); }
         }
       });
@@ -255,12 +410,53 @@ export function createRelaySecurity(dependencies) {
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "listening" && !verifying) {
           verifying = true;
-          void this.probe(node, nonce, proof).then(ok => {
+          void this.probe(node, nonce, proof).then(async ok => {
+            if (ok && node.hostname && this.clock() >= state.dnsValidUntil) {
+              const latest = await this.resolveHostname(node.hostname);
+              ok = latest?.ip === node.ip;
+              if (ok) this.scheduleDnsCheck(state, latest);
+            }
             if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-            if (!ok) return ws.close(1008, "Endpoint verification failed");
+            if (!ok || this.stopping || this.pendingNodes.get(node.id) !== ws) return ws.close(1008, "Endpoint verification failed");
+            const current = this.db.prepare("SELECT * FROM community_nodes WHERE id=?").get(node.id);
+            const rotating = current && equals(presented, current.pending);
+            if (!current || !rotating && !equals(presented, current.credential)) return ws.close(1008, "Endpoint verification failed");
+            const confirmed = this.db.prepare(`UPDATE OR IGNORE community_nodes SET ip=?, first_online_at=COALESCE(first_online_at,?)
+              WHERE id=? RETURNING *`).get(node.ip, this.clock(), node.id);
+            if (!confirmed) return ws.close(1008, "Endpoint verification failed");
+            if (rotating) {
+              confirmed.credential = presented;
+              confirmed.rotated = this.clock();
+              confirmed.pending = null;
+              confirmed.origin_key = originKey || confirmed.pending_origin_key;
+              confirmed.pending_origin_key = null;
+              this.db.prepare(`UPDATE community_nodes SET credential=?,pending=NULL,rotated=?,origin_key=?,pending_origin_key=NULL WHERE id=?`)
+                .run(presented, confirmed.rotated, confirmed.origin_key, node.id);
+              this.audit(confirmed.owner, "credential_rotated", node.id);
+              state.rotation = null;
+            } else if (originKey && !confirmed.origin_key) {
+              this.db.prepare("UPDATE community_nodes SET origin_key=? WHERE id=?").run(originKey, node.id);
+              confirmed.origin_key = originKey;
+              if (state.rotation?.password && confirmed.pending && !confirmed.pending_origin_key) {
+                const pendingKey = sealOriginKey(this.maskKey, node.id, state.rotation.password);
+                this.db.prepare("UPDATE community_nodes SET pending_origin_key=? WHERE id=?").run(pendingKey, node.id);
+                confirmed.pending_origin_key = pendingKey;
+              }
+            }
+            const old = this.nodes.get(node.id);
+            if (old) {
+              this.offline(old);
+              old.ws.terminate();
+            }
+            this.pendingNodes.delete(node.id);
+            this.nodes.set(node.id, state);
+            state.node = confirmed;
             clearTimeout(deadline);
             state.verified = true;
-            if (state.bandwidthSupported) state.bandwidthSentAt ??= this.clock();
+            state.bandwidthSentAt ??= this.clock();
+            if (node.upload_limit_mbps !== confirmed.upload_limit_mbps || node.download_limit_mbps !== confirmed.download_limit_mbps) {
+              this.send(state, { type: "bandwidth_limit", ...this.bandwidthLimits(confirmed) });
+            }
             this.send(state, { type: "verified" });
             this.send(state, { type: "sync_routes", routes: [...state.sessions].map(id => this.routes.get(id)?.routeId).filter(Boolean) });
           }).catch(() => ws.terminate());
@@ -270,7 +466,7 @@ export function createRelaySecurity(dependencies) {
         try { this.message(state, msg); } catch { console.error("[community-relay] Node update failed"); }
       });
       this.send(state, { type: "registered", nonce, proof, probes: this.probes,
-        managementPort: node.management_port, userPort: node.user_port, limitMbps: node.bandwidth_limit_mbps });
+        managementPort: node.management_port, userPort: node.user_port, publicIp: node.ip, ...this.bandwidthLimits(node) });
     },
 
     message(state, msg) {
@@ -292,6 +488,9 @@ export function createRelaySecurity(dependencies) {
         for (const key of ["pingMs", "inBps", "outBps", "activeUsers", "dailyUsers", "monthlyUsers", "inBytes", "outBytes"]) {
           metrics[key] = Number.isSafeInteger(msg[key]) && msg[key] >= 0 ? msg[key] : 0;
         }
+        for (const key of ["cpuPercent", "memoryPercent"]) {
+          if (Number.isFinite(msg[key]) && msg[key] >= 0 && msg[key] <= 100) metrics[key] = msg[key];
+        }
         const bootId = typeof msg.bootId === "string" && /^[a-f0-9-]{36}$/.test(msg.bootId) ? msg.bootId : "";
         if (state.lastTraffic?.bootId === bootId) {
           this.record(state.node.id, { region: "", isp: "", traffic: true }, 0, 0,
@@ -300,9 +499,9 @@ export function createRelaySecurity(dependencies) {
         }
         state.lastTraffic = { ...metrics, bootId };
         state.metrics = metrics;
-        if (state.bandwidthSupported && msg.limitMbps === state.node.bandwidth_limit_mbps) {
-          state.appliedLimitMbps = msg.limitMbps;
-          state.bandwidthSentAt = null;
+        if (!this.acknowledgeBandwidth(state, msg)) {
+          state.bandwidthApplied = false;
+          state.bandwidthSentAt ??= now;
         }
         this.quotaHeartbeat(state, msg.seq);
       } else if (msg.type === "quota_revoked") {
@@ -311,9 +510,7 @@ export function createRelaySecurity(dependencies) {
           this.accountLimits.release(grant);
           this.drainQueue();
         }
-      } else if (msg.type === "bandwidth_applied" && state.bandwidthSupported && msg.limitMbps === state.node.bandwidth_limit_mbps) {
-        state.appliedLimitMbps = msg.limitMbps;
-        state.bandwidthSentAt = null;
+      } else if (msg.type === "bandwidth_applied" && this.acknowledgeBandwidth(state, msg)) {
         this.drainQueue();
       } else if (msg.type === "speed" && !state.speedReady && Array.isArray(msg.results)) {
         state.speed = msg.results.slice(0, 16).filter(result => result &&
@@ -339,9 +536,11 @@ export function createRelaySecurity(dependencies) {
       } else if (msg.type === "rotated" && state.rotation &&
           msg.rotationId === state.rotation.id && msg.ok === true) {
         const credential = state.rotation.hash;
-        this.db.prepare("UPDATE community_nodes SET credential=?,pending=NULL,rotated=? WHERE id=? AND pending=?")
+        this.db.prepare(`UPDATE community_nodes SET credential=?,pending=NULL,rotated=?,
+          origin_key=pending_origin_key,pending_origin_key=NULL WHERE id=? AND pending=?`)
           .run(credential, now, state.node.id, credential);
-        Object.assign(state.node, { credential, pending: null, rotated: now });
+        Object.assign(state.node, { credential, pending: null, rotated: now,
+          origin_key: state.node.pending_origin_key, pending_origin_key: null });
         state.rotation = null;
         this.audit(state.node.owner, "credential_rotated", state.node.id);
       }
@@ -356,9 +555,14 @@ export function createRelaySecurity(dependencies) {
       }
     },
 
-    available(state, now) {
+    connected(state, now) {
       return state.online && state.verified &&
         now - state.last < HEARTBEAT_TIMEOUT && state.ws.readyState === WebSocket.OPEN;
+    },
+
+    available(state, now) {
+      return !state.node.paused && state.dnsMatches &&
+        (!state.node.hostname || now < state.dnsValidUntil) && this.connected(state, now);
     },
 
     tick() {
@@ -369,6 +573,7 @@ export function createRelaySecurity(dependencies) {
         this.pruneUnconnectedNodes(now);
       }
       for (const state of this.nodes.values()) {
+        if (state.node.hostname && this.connected(state, now) && now >= state.dnsCheckAt) this.refreshDns(state);
         if (state.bandwidthSentAt !== null && now - state.bandwidthSentAt >= 4000 &&
             state.ws.readyState === WebSocket.OPEN) {
           this.offline(state);
@@ -378,12 +583,15 @@ export function createRelaySecurity(dependencies) {
           this.offline(state);
           state.ws.terminate();
         }
-        if (this.available(state, now) && now - state.node.rotated >= ROTATION_INTERVAL &&
+        if (this.connected(state, now) && now - state.node.rotated >= ROTATION_INTERVAL &&
             (!state.rotation || now - state.rotation.at > 60_000)) {
           if (!state.rotation) {
             const password = secret(), hash = digest(password);
-            this.db.prepare("UPDATE community_nodes SET pending=? WHERE id=?").run(hash, state.node.id);
+            const pendingOriginKey = state.node.origin_key ? sealOriginKey(this.maskKey, state.node.id, password) : null;
+            this.db.prepare("UPDATE community_nodes SET pending=?,pending_origin_key=? WHERE id=?")
+              .run(hash, pendingOriginKey, state.node.id);
             state.node.pending = hash;
+            state.node.pending_origin_key = pendingOriginKey;
             state.rotation = { id: randomUUID(), at: now, hash, password };
           }
           state.rotation.at = now;

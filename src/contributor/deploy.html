@@ -29,7 +29,8 @@
     <section id="prereq">
       <h2>前置条件与网络要求</h2>
       <ul class="guide-list">
-        <li>准备<strong>独立公网IPv4</strong>，并确保节点的<strong>出站公网IP与登记的IPv4一致</strong>。</li>
+        <li>准备可直达的<strong>公网IPv4</strong>。使用域名时，设置为仅DNS解析，域名须解析到节点唯一的公网IPv4，移除该域名的AAAA记录。</li>
+        <li>公网IPv4会变化时，在DNS服务商设置自动更新，并采用该服务商支持的较短TTL。</li>
         <li>在防火墙和安全组中放行<strong>用户TCP端口</strong>（如<code>49383</code>）。<strong class="danger">管理端口严禁对公网开放</strong>。</li>
         <li>允许节点访问主服务端（HTTPS/WSS）和测速地址。</li>
         <li>在Linux或Windows上安装<strong>Node.js 24及以上版本</strong>，或使用<strong>Linux Docker</strong>容器运行。</li>
@@ -40,7 +41,7 @@
       <h2>1、创建节点并准备配置目录</h2>
       <ol class="guide-list">
         <li>登录<a href="/">Osmium贡献平台</a>，进入<strong>我的节点</strong>。</li>
-        <li>点击<strong>创建节点</strong>，填写节点名称、公网IPv4、管理端口和用户端口。</li>
+        <li>点击<strong>创建节点</strong>，填写节点名称、公网IPv4或域名、管理端口、用户端口、最高上行带宽和最高下行带宽。使用动态DNS域名时勾选<strong>DDNS节点</strong>。</li>
         <li>创建成功后立即点击<strong>复制节点配置</strong>，妥善保存。</li>
         <li>点击<strong>下载部署包</strong>，将<code>osmium-community-relay.tar.gz</code>解压到部署目录。</li>
         <li>在部署目录下创建<code>data</code>目录，将复制的配置保存为<code>data/node.json</code>。</li>
@@ -56,9 +57,9 @@ chmod 700 data</code></pre>
     </section>
 
     <section id="step-tls">
-      <h2>2、准备公网IPv4的TLS证书</h2>
+      <h2>2、准备TLS证书</h2>
       <ul class="guide-list">
-        <li>使用受信任的CA签发证书。<strong class="danger">证书的SAN必须包含节点的公网IPv4。</strong></li>
+        <li>使用受信任的CA签发证书。<strong class="danger">证书的SAN须匹配登记的域名或公网IPv4。</strong></li>
         <li>将完整证书链保存到<code>certs/fullchain.pem</code>，将对应私钥保存到<code>certs/privkey.pem</code>。</li>
         <li>证书续签后替换对应文件。</li>
       </ul>
@@ -143,9 +144,9 @@ docker run -d \
 
       <dl class="guide-faq">
         <dt>节点离线或未通过公网验证</dt>
-        <dd>检查安全组和防火墙是否放行用户TCP端口，并确认<code>certs/fullchain.pem</code>的SAN包含节点的公网IPv4。</dd>
+        <dd>检查安全组和防火墙是否放行用户TCP端口，并确认<code>certs/fullchain.pem</code>的SAN匹配已登记的域名或公网IPv4。</dd>
         <dt>连接主服务端被拒绝</dt>
-        <dd>核对节点的出站公网IPv4与平台登记值，并检查<code>data/node.json</code>中的节点配置。</dd>
+        <dd>核对节点的出站公网IPv4是否与登记的IPv4或域名的解析结果一致，并检查<code>data/node.json</code>。</dd>
         <dt>节点一直显示测速中</dt>
         <dd>检查节点的DNS解析、HTTPS出站连接和出站带宽限制。</dd>
         <dt>Docker启动时报权限错误</dt>

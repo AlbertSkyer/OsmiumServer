@@ -2,7 +2,7 @@ import { BlockList, isIP } from "node:net";
 
 function firstValidIp(raw, ipv4) {
   if (typeof raw !== "string") return "";
-  const candidate = ipv4(raw.split(",")[0].trim());
+  const candidate = ipv4(raw.trim());
   return isIP(candidate) ? candidate : "";
 }
 
@@ -24,10 +24,8 @@ export function createProxyTrust(env, ipv4) {
   }
   function verifiedIp(req) {
     const source = peerIp(req);
-    if (!trusted.has(source)) return source;
-    return firstValidIp(req.headers["x-real-ip"], ipv4) ||
-      firstValidIp(req.headers["cf-connecting-ip"], ipv4) ||
-      source;
+    if (!trustsForwarding || !trusted.has(source)) return source;
+    return firstValidIp(req.headers["x-real-ip"], ipv4) || source;
   }
   return {
     verifiedIp,
@@ -43,7 +41,9 @@ export function createProxyTrust(env, ipv4) {
       return trustsForwarding && trusted.has(peerIp(req));
     },
     secureRelayTraffic(req) {
-      return req.socket.encrypted || trusted.has(peerIp(req)) && String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase() === "https";
+      if (!trustsForwarding || !trusted.has(peerIp(req))) return Boolean(req.socket.encrypted);
+      return !!firstValidIp(req.headers["x-real-ip"], ipv4) &&
+        (Boolean(req.socket.encrypted) || req.headers["x-forwarded-proto"] === "https");
     }
   };
 }

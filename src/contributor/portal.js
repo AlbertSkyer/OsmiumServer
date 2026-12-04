@@ -7,11 +7,14 @@ const make = (tag, text, className) => {
 };
 const number = new Intl.NumberFormat("zh-CN");
 const time = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium", timeZone: "Asia/Shanghai" });
-const health = { offline: "离线", testing: "测速中", available: "可用", unavailable: "不可用" };
+const health = { offline: "离线", available: "可用", unavailable: "不可用", paused: "临时下线" };
 const tiers = { entry: "基础", standard: "标准", high: "高带宽" };
 const auditKinds = { online: "节点上线", offline: "节点离线", login: "账户登录", logout: "退出登录",
   login_failed: "登录失败", account_registered: "账户注册", account_created_by_admin: "账户创建", node_created: "创建节点",
-  node_removed: "移除节点", node_expired: "节点超时未上线自动移除", credential_rotated: "轮换接入密码", bandwidth_limit_changed: "调整带宽上限" };
+  node_removed: "移除节点", node_expired: "节点超时未上线自动移除", credential_rotated: "轮换接入密码",
+  bandwidth_limit_changed: "调整带宽上限", node_paused: "临时下线", node_resumed: "恢复分配" };
+const page = document.body.dataset.page;
+const pendingPause = new Set();
 let config = {}, selectedNode, currentCredential, loaded, geetestScript, verifyingHuman = false, refreshing = false;
 let codeCooldownTimer, codeCooldownUntil = 0;
 const widgets = new Map();
@@ -60,8 +63,7 @@ function table(target, headers, rows) {
   target.replaceChildren(el);
 }
 
-function draw(stats) {
-  get("db-ip-credit").hidden = stats.geoAttribution !== "db-ip";
+function drawOverview(stats) {
   const t = stats.totals;
   const metrics = [
     ["在线中转用户", number.format(t.activeUsers)], ["可用 / 不可用", `${t.available} / ${t.unavailable}`],
@@ -80,19 +82,26 @@ function draw(stats) {
     [n.label, n.region, n.isp, tiers[n.tier] ?? "—",
       make("span", n.available ? health.available : health.unavailable, n.available ? "mark online" : "mark"),
       n.activeUsers, size(n.inBps, "bit/s"), size(n.outBps, "bit/s")]));
+}
+
+function drawConnections(stats) {
   for (const type of ["regions", "networks"]) {
     table(get(type), [type === "regions" ? "地区" : "运营商", "通道成功", "通道失败", "未分配"],
       stats[type].map(n => [n.name, number.format(n.succeeded), number.format(n.failed), number.format(n.unassigned)]));
   }
-  if (!stats.nodes) return;
-  refreshNodeMap(stats.nodes, stats.mapGroups);
-  const nodeList = stats.nodes.map(n => {
+}
+
+const percent = value => Number.isFinite(value) ? `${number.format(value)}%` : "—";
+
+function drawNodes(nodes) {
+  const nodeList = nodes.map(n => {
     const card = make("article", undefined, "node"), action = make("button", "移除", "danger");
     card.append(make("h3", n.name), make("p", n.tier ? `${health[n.health]} · ${tiers[n.tier]}` : health[n.health],
       n.available ? "good" : "muted"),
-      make("p", `${n.ip} · 管理 ${n.managementPort} · 用户 ${n.userPort}`),
+      make("p", `${n.hostname ?? n.ip}${n.ddns ? "（DDNS）" : ""} · 管理 ${n.managementPort} · 用户 ${n.userPort}`),
       make("p", `实时用户 ${n.activeUsers} · 今日用户 ${n.dailyUsers} · 本月用户 ${n.monthlyUsers}`),
       make("p", `入口 ${size(n.inBps, "bit/s")} · 出口 ${size(n.outBps, "bit/s")}`),
+      make("p", `CPU ${percent(n.cpuPercent)} · 内存 ${percent(n.memoryPercent)}`),
       make("p", `今日通道成功 ${number.format(n.today.succeeded)} · 失败 ${number.format(n.today.failed)} · 流量 ${size(n.today.ingress + n.today.egress, "B")}`),
       make("p", n.pingMs === null ? n.id : `${n.id} · 主服务 RTT ${n.pingMs} ms`));
     if (n.speed.length) {
@@ -113,33 +122,66 @@ function draw(stats) {
     limit.onclick = () => {
       selectedNode = n.id;
       const form = get("bandwidth-form");
-      form.elements.limit.value = n.limitMbps;
+      form.elements.uploadLimitMbps.value = n.uploadLimitMbps;
+      form.elements.downloadLimitMbps.value = n.downloadLimitMbps;
       get("bandwidth-node").textContent = n.name;
       message(form, "");
       get("bandwidth-editor").showModal();
     };
-    card.append(make("p", n.limitMbps ? `带宽上限 ${n.limitMbps} Mbit/s` : "带宽不限"));
+    const pause = make("button", "临时下线", "pause-switch");
+    pause.type = "button";
+    pause.setAttribute("role", "switch");
+    pause.setAttribute("aria-checked", String(n.paused));
+    pause.disabled = pendingPause.has(n.id);
+    pause.onclick = () => void setPaused(n, pause);
+    card.append(make("p", `上行上限 ${n.uploadLimitMbps} Mbit/s · 下行上限 ${n.downloadLimitMbps} Mbit/s`));
     if (n.unconnectedExpiresAt) {
       card.append(make("p", `尚未上线 · 若未上线将于 ${time.format(n.unconnectedExpiresAt)} 自动删除`, "muted"));
     }
     const actions = make("div", undefined, "actions");
-    actions.append(limit, action);
+    actions.append(pause, limit, action);
     card.append(actions);
     return card;
   });
   get("own-nodes").replaceChildren(...(nodeList.length ? nodeList : [make("p", "尚未创建节点", "empty")]));
 }
 
+async function setPaused(node, button) {
+  pendingPause.add(node.id);
+  button.disabled = true;
+  const status = get("node-action-status");
+  status.hidden = true;
+  try {
+    await api("nodes/pause", { id: node.id, paused: !node.paused });
+    button.setAttribute("aria-checked", String(!node.paused));
+  } catch (err) {
+    status.textContent = displayError(err);
+    status.hidden = false;
+  } finally {
+    pendingPause.delete(node.id);
+    button.disabled = false;
+    void update();
+  }
+}
+
 async function update() {
   if (refreshing) return;
   refreshing = true;
   try {
-    draw(await api("stats"));
-    get("updated").textContent = `更新于 ${time.format(Date.now())}`;
-    if (config.email && get("audit-panel").open) {
+    if (page === "activity") {
       const { records } = await api("audit");
       table(get("audit"), ["时间（北京时间）", "操作", "节点"], records.map(r => [time.format(r.at), auditKinds[r.kind] ?? "其他操作", r.node ?? "—"]));
+    } else {
+      const stats = await api("stats");
+      if (page === "overview") drawOverview(stats);
+      if (page === "connections") drawConnections(stats);
+      if (page === "nodes") drawNodes(stats.nodes);
+      if (page === "map") {
+        get("db-ip-credit").hidden = stats.geoAttribution !== "db-ip";
+        refreshNodeMap(stats.nodes, stats.mapGroups);
+      }
     }
+    get("updated").textContent = `更新于 ${time.format(Date.now())}`;
   } catch (err) {
     get("updated").textContent = displayError(err);
   } finally { refreshing = false; }
@@ -284,86 +326,82 @@ get("logout").onclick = async () => {
   try { await api("logout", {}); location.replace("/"); }
   catch (err) { get("updated").textContent = displayError(err); }
 };
-get("open-create").onclick = () => {
-  get("copy-credentials").textContent = "复制节点配置";
-  get("create-form").hidden = false;
-  get("credentials").hidden = true;
-  message(get("create-form"), "");
-  resetCaptcha("create-captcha");
-  syncCodeCooldown();
-  get("create").showModal();
-  void captcha("create-captcha", "create_node");
-};
-get("send-node-code").onclick = async () => {
-  const form = get("create-form");
-  const button = get("send-node-code");
-  button.disabled = true;
-  message(form, "");
-  try {
-    const proof = await resolveNodeCaptcha("create-captcha");
-    await api("nodes/send-code", { captcha: proof });
-    codeCooldownUntil = Date.now() + 60_000;
-    syncCodeCooldown();
-    codeCooldownTimer ??= setInterval(syncCodeCooldown, 1000);
-    message(form, "验证码已发送至您的账户邮箱，10 分钟内有效。");
-  } catch (err) {
-    message(form, displayError(err));
-    syncCodeCooldown();
-  } finally {
+function bindNodeForms() {
+  get("open-create").onclick = () => {
+    get("copy-credentials").textContent = "复制节点配置";
+    get("create-form").hidden = false;
+    get("credentials").hidden = true;
+    message(get("create-form"), "");
     resetCaptcha("create-captcha");
-  }
-};
-submit("create-form", async (data, form) => {
-  try {
-    const proof = await resolveNodeCaptcha("create-captcha");
-    currentCredential = await api("nodes", { ...data, managementPort: Number(data.managementPort),
-      userPort: Number(data.userPort), captcha: proof });
-    get("credential-id").value = currentCredential.id;
-    get("credential-secret").value = currentCredential.password;
-    form.reset();
-    form.hidden = true;
-    get("credentials").hidden = false;
+    syncCodeCooldown();
+    get("create").showModal();
+    void captcha("create-captcha", "create_node");
+  };
+  get("send-node-code").onclick = async () => {
+    const form = get("create-form");
+    const button = get("send-node-code");
+    button.disabled = true;
+    message(form, "");
+    try {
+      const proof = await resolveNodeCaptcha("create-captcha");
+      await api("nodes/send-code", { captcha: proof });
+      codeCooldownUntil = Date.now() + 60_000;
+      syncCodeCooldown();
+      codeCooldownTimer ??= setInterval(syncCodeCooldown, 1000);
+      message(form, "验证码已发送至您的账户邮箱，10 分钟内有效。");
+    } catch (err) {
+      message(form, displayError(err));
+      syncCodeCooldown();
+    } finally {
+      resetCaptcha("create-captcha");
+    }
+  };
+  submit("create-form", async (data, form) => {
+    try {
+      const proof = await resolveNodeCaptcha("create-captcha");
+      currentCredential = await api("nodes", { ...data, ddns: form.elements.ddns.checked,
+        managementPort: Number(data.managementPort), userPort: Number(data.userPort),
+        uploadLimitMbps: Number(data.uploadLimitMbps), downloadLimitMbps: Number(data.downloadLimitMbps), captcha: proof });
+      get("credential-id").value = currentCredential.id;
+      get("credential-secret").value = currentCredential.password;
+      form.reset();
+      form.hidden = true;
+      get("credentials").hidden = false;
+      void update();
+    } finally { resetCaptcha("create-captcha"); }
+  });
+  get("create").onclose = () => {
+    currentCredential = undefined;
+    get("credential-id").value = "";
+    get("credential-secret").value = "";
+  };
+  get("copy-credentials").onclick = async event => {
+    const button = event.currentTarget, node = currentCredential;
+    if (!node) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(node, null, 2));
+      button.textContent = "已复制";
+    } catch { button.textContent = "错误码 CP-000"; }
+  };
+  submit("bandwidth-form", async (data, form) => {
+    await api("nodes/bandwidth", { id: selectedNode,
+      uploadLimitMbps: form.elements.uploadLimitMbps.valueAsNumber,
+      downloadLimitMbps: form.elements.downloadLimitMbps.valueAsNumber });
+    get("bandwidth-editor").close();
     void update();
-  } finally { resetCaptcha("create-captcha"); }
-});
-get("create").onclose = () => {
-  currentCredential = undefined;
-  get("credential-id").value = "";
-  get("credential-secret").value = "";
-};
-get("copy-credentials").onclick = async event => {
-  const button = event.currentTarget, node = currentCredential;
-  if (!node) return;
-  try {
-    await navigator.clipboard.writeText(JSON.stringify(node, null, 2));
-    button.textContent = "已复制";
-  } catch { button.textContent = "错误码 CP-000"; }
-};
-submit("bandwidth-form", async (data, form) => {
-  await api("nodes/bandwidth", { id: selectedNode, limitMbps: form.elements.limit.valueAsNumber });
-  get("bandwidth-editor").close();
-  void update();
-});
-submit("remove-form", async (data, form) => {
-  await api("nodes/remove", { id: selectedNode, password: data.password });
-  form.reset();
-  get("remove").close();
-  void update();
-});
-get("audit-panel").ontoggle = () => void update();
-const navigation = [...document.querySelectorAll(".sidebar a[href^='#']")];
-function selectSection() {
-  const target = location.hash === "#node-map" ? "#nodes" : location.hash;
-  const hash = navigation.some(link => link.hash === target) ? target : "#overview";
-  for (const link of navigation) {
-    if (link.hash === hash) link.setAttribute("aria-current", "location");
-    else link.removeAttribute("aria-current");
-  }
-  if (hash === "#activity") get("audit-panel").open = true;
+  });
+  submit("remove-form", async (data, form) => {
+    await api("nodes/remove", { id: selectedNode, password: data.password });
+    form.reset();
+    get("remove").close();
+    void update();
+  });
 }
-window.addEventListener("hashchange", selectSection);
+const legacyPath = { "#nodes": "/workspace/nodes", "#node-map": "/workspace/map",
+  "#connections": "/workspace/connections", "#activity": "/workspace/activity" }[location.hash];
+if (page === "overview" && legacyPath) location.replace(legacyPath);
+if (page === "nodes") bindNodeForms();
 window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
-selectSection();
 api("workspace").then(data => {
   config = data;
   get("account-email").textContent = data.email;

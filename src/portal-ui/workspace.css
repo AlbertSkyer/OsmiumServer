@@ -14,8 +14,8 @@
   padding: 7px 12px; color: inherit; border-radius: 5px; text-decoration: none;
 }
 .sidebar a:hover { background: var(--pressed); }
-.sidebar a[aria-current="location"] { background: var(--selection); font-weight: 600; }
-.sidebar a[aria-current="location"]::before {
+.sidebar a:is([aria-current="location"], [aria-current="page"]) { background: var(--selection); font-weight: 600; }
+.sidebar a:is([aria-current="location"], [aria-current="page"])::before {
   content: ""; position: absolute; left: 0; width: 3px; height: 17px; border-radius: 2px; background: var(--accent);
 }
 .sidebar svg { width: 16px; height: 16px; flex: none; }
@@ -50,7 +50,7 @@ dialog .close button { padding: 0 9px; }
   .shell { grid-template-columns: 1fr; }
   .sidebar { position: static; flex-direction: row; flex-wrap: wrap; padding: 4px 12px 10px; }
   .sidebar a { padding: 6px 10px; }
-  .sidebar a[aria-current="location"]::before { left: 10px; right: 10px; bottom: 1px; width: auto; height: 2px; }
+  .sidebar a:is([aria-current="location"], [aria-current="page"])::before { left: 10px; right: 10px; bottom: 1px; width: auto; height: 2px; }
   .workspace { border-radius: 0; }
   .titlebar { padding-inline: 12px; }
 }

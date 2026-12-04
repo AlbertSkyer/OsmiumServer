@@ -27,8 +27,17 @@ const loginAssets = assets([
 loginAssets.set("/base.css", [css, portalStyles.base]);
 loginAssets.set("/auth.css", [css, portalStyles.auth]);
 loginAssets.set("/logo.png", ["image/png", portalStyles.logo]);
+const pageTemplate = readFileSync(new URL("./contributor/workspace.html", import.meta.url), "utf8");
+const workspacePages = new Map([
+  ["/workspace", "overview"], ["/workspace/nodes", "nodes"], ["/workspace/map", "map"],
+  ["/workspace/connections", "connections"], ["/workspace/activity", "activity"]
+].map(([path, page]) => [
+  path,
+  pageTemplate.replace(/<!-- page:(\S+) -->([\s\S]*?)<!-- \/page -->/g, (_, name, markup) => name === page ? markup : "")
+    .replace('data-page=""', `data-page="${page}"`)
+    .replace(`<a href="${path}">`, `<a href="${path}" aria-current="page">`)
+]));
 const workspaceAssets = assets([
-  ["/workspace", html, "./contributor/workspace.html"],
   ["/workspace.js", js, "./contributor/portal.js"],
   ["/node-map.js", js, "./contributor/node-map.js"],
   ["/map/china.json", "application/json", "./contributor/map/china.json"],
@@ -72,10 +81,12 @@ export function openContributorPortal(relay, env, extractIp, { verifyCaptcha = v
       if (publicAsset) return res.writeHead(200, { "Content-Type": publicAsset[0] }).end(publicAsset[1]);
       if (!access.allowRead(ip)) return fail(429);
       if (path === "/api/config") return send(200, access.loginConfig());
-      if (path === "/workspace" && !account && req.headers["sec-fetch-mode"] === "navigate") {
+      const page = workspacePages.get(path);
+      if (page && !account && req.headers["sec-fetch-mode"] === "navigate") {
         return res.writeHead(303, { Location: "/" }).end();
       }
       if (!account) return fail(401);
+      if (page) return res.writeHead(200, { "Content-Type": html }).end(page);
       const workspace = workspaceAssets.get(path);
       if (workspace) return res.writeHead(200, { "Content-Type": workspace[0] }).end(workspace[1]);
       if (path === "/download/relay") {
@@ -99,9 +110,9 @@ export function openContributorPortal(relay, env, extractIp, { verifyCaptcha = v
     }
     return access.post(req, res, {
       path, ip, now, send, fail,
-      respond(operation, id, value) {
+      async respond(operation, id, value) {
         if (operation === "create") {
-          const node = relay.create(id, value);
+          const node = await relay.create(id, value);
           if (!node) {
             fail(400);
             return false;
@@ -109,8 +120,10 @@ export function openContributorPortal(relay, env, extractIp, { verifyCaptcha = v
           send(201, node);
           return true;
         }
-        if (operation === "bandwidth") {
-          const status = relay.setBandwidthLimit(value.id, value.limitMbps, id);
+        if (operation === "bandwidth" || operation === "pause") {
+          const status = operation === "bandwidth"
+            ? relay.setBandwidthLimit(value.id, value.uploadLimitMbps, value.downloadLimitMbps, id)
+            : relay.setPaused(id, value.id, value.paused);
           return status === 200 ? send(200, { ok: true }) : fail(status);
         }
         return relay.remove(id, value) ? send(200, { ok: true }) : fail(404);

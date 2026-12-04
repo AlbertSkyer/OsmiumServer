@@ -47,6 +47,7 @@ export function createContributorAccess(relay, env, origin, { sendCommunityVerif
   const canRegister = policy => Boolean(policy.registration &&
     captchaReady() && (!policy.verifyEmail || canSend(policy)));
   const rate = new Map();
+  const creatingNodes = new Set();
   function allow(key, limit, duration) {
     const now = Date.now();
     let window = rate.get(key);
@@ -230,14 +231,24 @@ export function createContributorAccess(relay, env, origin, { sendCommunityVerif
       const attempted = db.prepare("UPDATE contributor_node_otps SET attempts=attempts+1 WHERE owner=? AND code=? AND expires>? AND attempts<5")
         .run(account.id, otp.code, Date.now());
       if (!attempted.changes || !same(otp.code, nodeOtpHash(data.code))) return fail(400);
-      if (respond("create", account.id, data)) {
-        db.prepare("DELETE FROM contributor_node_otps WHERE owner=? AND code=?").run(account.id, otp.code);
+      if (creatingNodes.has(account.id)) return fail(409);
+      creatingNodes.add(account.id);
+      try {
+        if (await respond("create", account.id, data)) {
+          db.prepare("DELETE FROM contributor_node_otps WHERE owner=? AND code=?").run(account.id, otp.code);
+        }
+      } finally {
+        creatingNodes.delete(account.id);
       }
       return;
     }
     if (path === "/api/nodes/bandwidth") {
       if (!allow(`bandwidth:${account.id}`, 24, 600_000)) return fail(429);
       return respond("bandwidth", account.id, data);
+    }
+    if (path === "/api/nodes/pause") {
+      if (!allow(`pause:${account.id}`, 24, 600_000)) return fail(429);
+      return respond("pause", account.id, data);
     }
     if (path === "/api/nodes/remove") {
       if (!allow(`remove:${account.id}`, 8, 600_000)) return fail(429);

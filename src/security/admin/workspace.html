@@ -44,8 +44,8 @@
               </div>
             </div>
             <p id="bandwidth-usage" class="muted"></p>
-            <label>最高带宽（Mbit/s）<input name="limit" type="number" min="0" max="100000" step="1" required></label>
-            <p class="muted">填写 0 可取消带宽上限。</p>
+            <label>最高上行带宽（Mbit/s）<input name="uploadLimitMbps" type="number" min="1" max="100000" step="1" required></label>
+            <label>最高下行带宽（Mbit/s）<input name="downloadLimitMbps" type="number" min="1" max="100000" step="1" required></label>
             <div class="actions"><button type="submit" class="primary">保存带宽上限</button></div>
           </form>
         </section>

@@ -1,5 +1,6 @@
 import { createRelaySecurity } from "./security/relay-security.mjs";
 import { RelayAccountLimits, relayLeaseMs } from "./relay-account-limits.mjs";
+import { relayHostname, relayResolver } from "./relay-dns.mjs";
 import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import https from "node:https";
 import { isIP } from "node:net";
@@ -10,6 +11,19 @@ const roles = ["client", "host"];
 const queueLifetimeMs = 120_000;
 const queueLimit = 1000;
 const requestedBandwidth = { video: 8_000_000, audio: 250_000 };
+const validBandwidth = value => Number.isSafeInteger(value) && value >= 1 && value <= 100_000;
+const nodeDefinition = `(
+  id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES contributor_accounts(id), name TEXT NOT NULL,
+  name_key TEXT NOT NULL UNIQUE, ip TEXT NOT NULL, management_port INTEGER NOT NULL,
+  user_port INTEGER NOT NULL, credential TEXT NOT NULL, pending TEXT, rotated INTEGER NOT NULL,
+  bandwidth_limit_mbps INTEGER NOT NULL DEFAULT 8,
+  created_at INTEGER NOT NULL DEFAULT 0, first_online_at INTEGER,
+  hostname TEXT, ddns INTEGER NOT NULL DEFAULT 0 CHECK(ddns IN (0,1)),
+  paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+  upload_limit_mbps INTEGER NOT NULL DEFAULT 8 CHECK(upload_limit_mbps BETWEEN 1 AND 100000),
+  download_limit_mbps INTEGER NOT NULL DEFAULT 8 CHECK(download_limit_mbps BETWEEN 1 AND 100000),
+  origin_key TEXT, pending_origin_key TEXT
+)`;
 
 export const ipv4 = value => String(value ?? "").replace(/^::ffff:/i, "");
 
@@ -31,14 +45,7 @@ export function openCommunitySchema(db) {
     CREATE TABLE IF NOT EXISTS contributor_sessions (
       token TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS community_nodes (
-      id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES contributor_accounts(id), name TEXT NOT NULL,
-      name_key TEXT NOT NULL UNIQUE, ip TEXT NOT NULL, management_port INTEGER NOT NULL,
-      user_port INTEGER NOT NULL, credential TEXT NOT NULL, pending TEXT,
-      rotated INTEGER NOT NULL, bandwidth_limit_mbps INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL DEFAULT 0, first_online_at INTEGER,
-      UNIQUE(ip, user_port)
-    );
+    CREATE TABLE IF NOT EXISTS community_nodes ${nodeDefinition};
     CREATE TABLE IF NOT EXISTS contributor_audit (
       seq INTEGER PRIMARY KEY, owner TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, node TEXT
     );
@@ -60,6 +67,53 @@ export function openCommunitySchema(db) {
   if (!nodeColumns.has("first_online_at")) {
     db.exec("ALTER TABLE community_nodes ADD COLUMN first_online_at INTEGER");
   }
+  if (!nodeColumns.has("hostname")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN hostname TEXT");
+  }
+  if (!nodeColumns.has("ddns")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN ddns INTEGER NOT NULL DEFAULT 0 CHECK(ddns IN (0,1))");
+  }
+  if (!nodeColumns.has("paused")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1))");
+  }
+  if (!nodeColumns.has("upload_limit_mbps")) {
+    db.exec(`SAVEPOINT migrate_node_bandwidth;
+      ALTER TABLE community_nodes ADD COLUMN upload_limit_mbps INTEGER NOT NULL DEFAULT 8 CHECK(upload_limit_mbps BETWEEN 1 AND 100000);
+      ALTER TABLE community_nodes ADD COLUMN download_limit_mbps INTEGER NOT NULL DEFAULT 8 CHECK(download_limit_mbps BETWEEN 1 AND 100000);
+      UPDATE community_nodes SET bandwidth_limit_mbps = CASE WHEN bandwidth_limit_mbps BETWEEN 1 AND 100000 THEN bandwidth_limit_mbps ELSE 8 END;
+      UPDATE community_nodes SET upload_limit_mbps=bandwidth_limit_mbps, download_limit_mbps=bandwidth_limit_mbps;
+      RELEASE migrate_node_bandwidth;`);
+  }
+  if (!nodeColumns.has("origin_key")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN origin_key TEXT");
+  }
+  if (!nodeColumns.has("pending_origin_key")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN pending_origin_key TEXT");
+  }
+  const legacyUnique = db.prepare(`SELECT 1 FROM pragma_index_list('community_nodes') AS indexes WHERE origin='u'
+    AND (SELECT group_concat(name, ',') FROM pragma_index_info(indexes.name))='ip,user_port'`).get();
+  if (legacyUnique) {
+    const fields = `id,owner,name,name_key,ip,management_port,user_port,credential,pending,rotated,
+      bandwidth_limit_mbps,created_at,first_online_at,hostname,ddns,paused,upload_limit_mbps,
+      download_limit_mbps,origin_key,pending_origin_key`;
+    db.exec("SAVEPOINT relay_endpoint_claims");
+    try {
+      db.exec(`CREATE TABLE community_nodes_migrated ${nodeDefinition};
+        INSERT INTO community_nodes_migrated(${fields}) SELECT ${fields} FROM community_nodes;
+        UPDATE community_nodes_migrated SET first_online_at=0 WHERE created_at=0 AND first_online_at IS NULL;
+        DROP TABLE community_nodes;
+        ALTER TABLE community_nodes_migrated RENAME TO community_nodes;
+        RELEASE relay_endpoint_claims;`);
+    } catch (error) {
+      db.exec("ROLLBACK TO relay_endpoint_claims; RELEASE relay_endpoint_claims");
+      throw error;
+    }
+  }
+  db.exec(`DROP INDEX IF EXISTS community_nodes_host_port;
+    CREATE UNIQUE INDEX IF NOT EXISTS community_nodes_verified_ip_port ON community_nodes(ip,user_port)
+      WHERE first_online_at IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS community_nodes_verified_host_port ON community_nodes(hostname,user_port)
+      WHERE hostname IS NOT NULL AND first_online_at IS NOT NULL;`);
 }
 
 function distance(a, b) {
@@ -128,15 +182,19 @@ function isSafeProbeHost(rawHostname) {
 }
 
 export class CommunityRelay {
-  constructor(db, { city, asn, probe, probes = [], maskKey = secret(), clock = Date.now } = {}) {
+  constructor(db, { city, asn, probe, probes = [], controlOriginFile, maskKey = secret(), clock = Date.now,
+    resolveHostname = relayResolver(isPublicIPv4) } = {}) {
     this.db = db;
     this.city = city;
     this.asn = asn;
     this.clock = clock;
     this.probe = probe ?? checkReachability;
+    this.resolveHostname = resolveHostname;
     this.probes = probes;
+    this.controlOriginFile = controlOriginFile;
     this.maskKey = maskKey;
     this.nodes = new Map();
+    this.pendingNodes = new Map();
     this.routes = new Map();
     this.inFlight = new Map();
     this.waiting = new Map();
@@ -161,7 +219,7 @@ export class CommunityRelay {
         typeof item.region !== "string" || !item.region || typeof item.isp !== "string" || !item.isp;
     })) throw new Error("Invalid RELAY_SPEED_PROBES configuration");
     if (probes.length && (!city || !asn)) throw new Error("Community relay requires both City and ASN GeoIP databases");
-    const relay = new CommunityRelay(db, { city, asn, probes,
+    const relay = new CommunityRelay(db, { city, asn, probes, controlOriginFile: env.RELAY_CONTROL_ORIGIN_FILE?.trim(),
       maskKey: env.APP_SECRET?.length >= 32 ? env.APP_SECRET : secret() });
     relay.quotaFenceUntil = relay.clock() + relayLeaseMs;
     relay.timer = setInterval(() => {
@@ -195,6 +253,7 @@ export class CommunityRelay {
 
   remove(owner, id) {
     if (!this.db.prepare("DELETE FROM community_nodes WHERE owner=? AND id=?").run(owner, id).changes) return false;
+    this.pendingNodes.get(id)?.terminate();
     const state = this.nodes.get(id);
     if (state) {
       this.offline(state);
@@ -245,37 +304,59 @@ export class CommunityRelay {
     this.pruneUnconnectedNodes(this.clock());
     return {
       queueCount: new Set(Array.from(this.waiting.values(), route => route.sid)).size,
-      nodes: this.db.prepare("SELECT id, name, bandwidth_limit_mbps AS limitMbps FROM community_nodes ORDER BY name_key").all()
+      nodes: this.db.prepare(`SELECT id, name, upload_limit_mbps AS uploadLimitMbps,
+        download_limit_mbps AS downloadLimitMbps FROM community_nodes ORDER BY name_key`).all()
         .map(node => {
           const state = this.nodes.get(node.id);
-          const online = !!state && this.available(state, this.clock());
-          return { ...node, online, applied: online && state.appliedLimitMbps === node.limitMbps,
+          const online = !!state && this.connected(state, this.clock());
+          return { ...node, online, applied: online && state.bandwidthApplied,
             outBps: online ? state.metrics.outBps ?? 0 : 0 };
         })
     };
   }
 
-  setBandwidthLimit(id, limitMbps, owner = null) {
+  setBandwidthLimit(id, uploadLimitMbps, downloadLimitMbps, owner = null) {
     if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id) ||
-        !Number.isSafeInteger(limitMbps) || limitMbps < 0 || limitMbps > 100_000) return 400;
-    const node = this.db.prepare("SELECT owner, bandwidth_limit_mbps FROM community_nodes WHERE id=?").get(id);
+        !validBandwidth(uploadLimitMbps) || !validBandwidth(downloadLimitMbps)) return 400;
+    const node = this.db.prepare("SELECT owner, upload_limit_mbps, download_limit_mbps FROM community_nodes WHERE id=?").get(id);
     if (!node || owner !== null && node.owner !== owner) return 404;
-    if (node.bandwidth_limit_mbps === limitMbps) return 200;
-    this.db.prepare("UPDATE community_nodes SET bandwidth_limit_mbps=? WHERE id=?").run(limitMbps, id);
+    if (node.upload_limit_mbps === uploadLimitMbps && node.download_limit_mbps === downloadLimitMbps) return 200;
+    const limitMbps = Math.min(uploadLimitMbps, downloadLimitMbps);
+    this.db.prepare(`UPDATE community_nodes SET bandwidth_limit_mbps=?, upload_limit_mbps=?,
+      download_limit_mbps=? WHERE id=?`).run(limitMbps, uploadLimitMbps, downloadLimitMbps, id);
     this.audit(node.owner, "bandwidth_limit_changed", id);
     const state = this.nodes.get(id);
     if (state) {
-      state.node.bandwidth_limit_mbps = limitMbps;
+      Object.assign(state.node, { bandwidth_limit_mbps: limitMbps,
+        upload_limit_mbps: uploadLimitMbps, download_limit_mbps: downloadLimitMbps });
       if (state.ws.readyState === WebSocket.OPEN) {
-        if (state.bandwidthSupported) {
-          state.bandwidthSentAt = this.clock();
-          if (!this.send(state, { type: "bandwidth_limit", limitMbps })) state.ws.terminate();
-        } else if (limitMbps) {
-          this.offline(state);
-          state.ws.terminate();
+        state.bandwidthApplied = false;
+        state.bandwidthSentAt = this.clock();
+        if (!this.send(state, { type: "bandwidth_limit", ...this.bandwidthLimits(state.node) })) state.ws.terminate();
+      }
+    }
+    this.drainQueue();
+    return 200;
+  }
+
+  setPaused(owner, id, paused) {
+    if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id) || typeof paused !== "boolean") return 400;
+    const node = this.db.prepare("SELECT paused FROM community_nodes WHERE id=? AND owner=?").get(id, owner);
+    if (!node) return 404;
+    if (Boolean(node.paused) === paused) return 200;
+    this.db.prepare("UPDATE community_nodes SET paused=? WHERE id=?").run(Number(paused), id);
+    const state = this.nodes.get(id);
+    if (state) {
+      state.node.paused = Number(paused);
+      if (paused) {
+        for (const pending of this.inFlight.values()) if (pending.ws === state.ws) pending.finish(false);
+        for (const routeId of state.sessions) {
+          const route = this.routes.get(routeId);
+          if (route) this.fail(route, false);
         }
       }
     }
+    this.audit(owner, paused ? "node_paused" : "node_resumed", id);
     this.drainQueue();
     return 200;
   }
@@ -299,7 +380,7 @@ export class CommunityRelay {
     }, 0);
     const measuredLoad = state.sessions.size ? Math.max(state.metrics.inBps ?? 0, state.metrics.outBps ?? 0) : 0;
     const load = Math.max(committed, measuredLoad) + reserved;
-    return (!state.bandwidthSupported || state.appliedLimitMbps === state.node.bandwidth_limit_mbps) &&
+    return state.bandwidthApplied &&
       load + estimate(channel, hardBps) <= capacity;
   }
 
@@ -456,14 +537,14 @@ export class CommunityRelay {
         if (!proofs || saturated || !currentConnection || this.routes.get(route.id) !== route) {
           this.accountLimits.retire(grant);
           if (state.ws === connection) this.send(state, { type: "revoke", routeId });
-          if (!proofs && this.routes.get(route.id) === route) this.record(state.node.id, route.clientGeo, 0, 1);
+          if (!proofs && currentConnection && this.routes.get(route.id) === route) this.record(state.node.id, route.clientGeo, 0, 1);
           if (saturated) {
             route.tried.delete(state.node.id);
             saturatedConnections.add(connection);
           }
           continue;
         }
-        const path = `wss://${state.node.ip}:${state.node.user_port}/${route.channel === "audio" ? "relay-audio" : "relay"}`;
+        const path = `wss://${state.node.hostname ?? state.node.ip}:${state.node.user_port}/${route.channel === "audio" ? "relay-audio" : "relay"}`;
         Object.assign(route, { routeId, path, expires, tokens, proofs, node: state, grant,
           authorized: new Set(), authReplies: new Map(), ready: new Set(), status: "offered" });
         state.sessions.add(route.id);
@@ -496,9 +577,9 @@ export class CommunityRelay {
     route.grant = null;
   }
 
-  fail(route) {
+  fail(route, countFailure = true) {
     if (!["offered", "active"].includes(route.status)) return;
-    this.record(route.node.node.id, route.clientGeo, 0, 1);
+    if (countFailure) this.record(route.node.node.id, route.clientGeo, 0, 1);
     route.tried.set(route.node.node.id, route.grant.ws);
     this.drop(route);
     this.assign(route);
@@ -527,9 +608,10 @@ export class CommunityRelay {
   snapshot(owner) {
     const now = this.clock(), day = chinaDate(now);
     this.pruneUnconnectedNodes(now);
-    const summarize = state => {
+    const summarize = (row, state) => {
       const available = !!state && this.available(state, now);
-      const health = available ? "available" : "offline";
+      const connected = !!state && this.connected(state, now);
+      const health = row.paused ? "paused" : available ? "available" : connected ? "unavailable" : "offline";
       const { activeUsers = 0, inBps = 0, outBps = 0, dailyUsers = 0, monthlyUsers = 0, pingMs = 0 } = state?.metrics ?? {};
       const rates = state?.speed?.map(result => result.mbps).sort((a, b) => a - b) ?? [];
       const typicalMbps = rates[Math.floor((rates.length - 1) / 2)] ?? 0;
@@ -537,10 +619,11 @@ export class CommunityRelay {
       return { available, health, activeUsers: available ? activeUsers : 0, inBps: available ? inBps : 0,
         outBps: available ? outBps : 0, dailyUsers, monthlyUsers, pingMs: available ? pingMs : null, tier };
     };
-    const rows = this.db.prepare("SELECT id,owner,name,ip,management_port,user_port,bandwidth_limit_mbps,created_at,first_online_at FROM community_nodes").all();
+    const rows = this.db.prepare(`SELECT id,owner,name,ip,hostname,ddns,paused,management_port,user_port,
+      upload_limit_mbps,download_limit_mbps,created_at,first_online_at FROM community_nodes`).all();
     const data = rows.map(row => {
       const state = this.nodes.get(row.id);
-      return { row, state, geo: state?.geo ?? this.geo(row.ip), ...summarize(state) };
+      return { row, state, geo: state?.geo ?? this.geo(row.ip), ...summarize(row, state) };
     });
     const totals = data.reduce((acc, node) => {
       acc[node.available ? "available" : "unavailable"]++;
@@ -567,7 +650,10 @@ export class CommunityRelay {
         .all(day, owner).map(row => [row.node, row]));
       nodes = data.filter(entry => entry.row.owner === owner).map(({ row, state, geo, ...metrics }) => ({
         id: row.id, name: row.name, ip: row.ip, managementPort: row.management_port, userPort: row.user_port,
-        limitMbps: row.bandwidth_limit_mbps,
+        hostname: row.hostname, ddns: Boolean(row.ddns), paused: Boolean(row.paused),
+        uploadLimitMbps: row.upload_limit_mbps, downloadLimitMbps: row.download_limit_mbps,
+        cpuPercent: state && this.connected(state, now) ? state.metrics.cpuPercent ?? null : null,
+        memoryPercent: state && this.connected(state, now) ? state.metrics.memoryPercent ?? null : null,
         createdAt: row.created_at || 0,
         firstOnlineAt: row.first_online_at || null,
         unconnectedExpiresAt: row.created_at > 0 && !row.first_online_at ? row.created_at + UNCONNECTED_NODE_TTL : null,
@@ -605,7 +691,9 @@ const { helpers, methods } = createRelaySecurity({
   isIP,
   randomBytes,
   randomUUID,
+  relayHostname,
   roles,
+  validBandwidth,
   timingSafeEqual
 });
 const {

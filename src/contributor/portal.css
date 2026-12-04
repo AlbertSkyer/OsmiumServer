@@ -25,9 +25,10 @@ tbody tr:last-child td { border-bottom: 0; }
   color: var(--muted); background: var(--pressed); font-weight: 600;
 }
 .mark.online { color: var(--success); background: var(--success-bg); }
-summary { cursor: pointer; font-size: 18px; font-weight: 600; }
-details[open] summary { margin-bottom: 14px; }
 .ports { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.form-stack .check-row { display: flex; align-items: center; gap: 8px; }
+.check-row input { width: auto; min-height: auto; accent-color: var(--accent); }
+.pause-switch[aria-checked="true"] { background: var(--selection); border-color: var(--accent); }
 .code-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: end; }
 .code-row button { white-space: nowrap; }
 .map-controls { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }

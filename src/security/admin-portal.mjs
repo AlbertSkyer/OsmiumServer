@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import http from "node:http";
 import https from "node:https";
 import { createContributorAccount } from "./contributor-accounts.mjs";
@@ -63,8 +65,17 @@ export function openAdminPortal(relay, env, styles, { clock = Date.now, log = co
   if (!loopback && !origin) throw new Error("Admin origin is required");
 
   let displayed = generate();
-  let displayedConfigKey = generate();
-  let configHash = hash(displayedConfigKey);
+  const configDirectory = mkdtempSync(join(process.env.RUNTIME_DIRECTORY || tmpdir(), "osmium-admin-"));
+  const configKeyFile = join(configDirectory, "config-key");
+  let configHash;
+  try {
+    const configKey = generate();
+    writeFileSync(configKeyFile, configKey + "\n", { mode: 0o600, flag: "wx" });
+    configHash = hash(configKey);
+  } catch (error) {
+    try { rmdirSync(configDirectory); } catch {}
+    throw error;
+  }
   let bootstrapHash = hash(displayed);
   const deadline = clock() + lifetimeMs;
   let processHash = null;
@@ -179,7 +190,7 @@ export function openAdminPortal(relay, env, styles, { clock = Date.now, log = co
     }
     if (path === "/api/bandwidth") {
       if (!allowWindow("bandwidth", 30, now)) return fail(429);
-      const status = relay.setBandwidthLimit(input.id, input.limitMbps);
+      const status = relay.setBandwidthLimit(input.id, input.uploadLimitMbps, input.downloadLimitMbps);
       return status === 200 ? send(status, { ok: true }) : fail(status);
     }
     if (path === "/api/announcements") {
@@ -233,13 +244,13 @@ export function openAdminPortal(relay, env, styles, { clock = Date.now, log = co
   server.maxConnections = 64;
   server.once("listening", () => {
     origin ??= new URL(`${tls ? "https" : "http"}://${host === "::1" ? "[::1]" : host}:${server.address().port}`);
-    log(`[OsmiumAdmin] configuration key: ${displayedConfigKey}\n[OsmiumAdmin] ${origin.origin} — startup token: ${displayed}`);
+    log(`[OsmiumAdmin] configuration key file: ${configKeyFile}\n[OsmiumAdmin] ${origin.origin} — startup token: ${displayed}`);
     displayed = null;
-    displayedConfigKey = null;
   });
   server.once("close", () => {
     displayed = null;
-    displayedConfigKey = configHash = null;
+    configHash = null;
+    try { unlinkSync(configKeyFile); rmdirSync(configDirectory); } catch {}
     bootstrapHash = processHash = session = null;
   });
   return { server, host, port };

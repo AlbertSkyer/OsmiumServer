@@ -61,7 +61,8 @@ export function mount({ root, state, request, exit }) {
     if (!node) return;
     item("node-value").textContent = node.name;
     for (const option of options.children) option.setAttribute("aria-selected", String(option.dataset.id === node.id));
-    bandwidthForm.elements.limit.value = node.limitMbps;
+    bandwidthForm.elements.uploadLimitMbps.value = node.uploadLimitMbps;
+    bandwidthForm.elements.downloadLimitMbps.value = node.downloadLimitMbps;
     const rate = (node.outBps / 1_000_000).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
     const live = node.applied ? "已应用" : node.online ? "待应用" : "节点离线";
     item("bandwidth-usage").textContent = `当前转发 ${rate} Mbit/s · ${live}`;
@@ -207,9 +208,10 @@ export function mount({ root, state, request, exit }) {
   bandwidthForm.onsubmit = event => {
     event.preventDefault();
     const id = nodePicker.value;
-    const limitMbps = bandwidthForm.elements.limit.valueAsNumber;
+    const uploadLimitMbps = bandwidthForm.elements.uploadLimitMbps.valueAsNumber;
+    const downloadLimitMbps = bandwidthForm.elements.downloadLimitMbps.valueAsNumber;
     void perform(event.submitter, async () => {
-      await post("bandwidth", { id, limitMbps });
+      await post("bandwidth", { id, uploadLimitMbps, downloadLimitMbps });
       await loadBandwidth();
       notify("带宽设置已保存");
     });
