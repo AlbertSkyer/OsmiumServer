@@ -1,0 +1,609 @@
+import { createRelaySecurity } from "./security/relay-security.mjs";
+import { RelayAccountLimits, relayLeaseMs } from "./relay-account-limits.mjs";
+import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import https from "node:https";
+import { isIP } from "node:net";
+import maxmind from "maxmind";
+import { WebSocket, WebSocketServer } from "ws";
+
+const roles = ["client", "host"];
+const queueLifetimeMs = 120_000;
+const queueLimit = 1000;
+const requestedBandwidth = { video: 8_000_000, audio: 250_000 };
+
+export const ipv4 = value => String(value ?? "").replace(/^::ffff:/i, "");
+
+export function chinaDate(now = Date.now()) {
+  return new Date(now + 8 * 3_600_000).toISOString().slice(0, 10);
+}
+
+export function openCommunitySchema(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS contributor_accounts (
+      id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS contributor_otps (
+      email TEXT PRIMARY KEY, code TEXT NOT NULL, expires INTEGER NOT NULL, attempts INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS contributor_node_otps (
+      owner TEXT PRIMARY KEY, code TEXT NOT NULL, expires INTEGER NOT NULL, attempts INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS contributor_sessions (
+      token TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS community_nodes (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES contributor_accounts(id), name TEXT NOT NULL,
+      name_key TEXT NOT NULL UNIQUE, ip TEXT NOT NULL, management_port INTEGER NOT NULL,
+      user_port INTEGER NOT NULL, credential TEXT NOT NULL, pending TEXT,
+      rotated INTEGER NOT NULL, bandwidth_limit_mbps INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT 0, first_online_at INTEGER,
+      UNIQUE(ip, user_port)
+    );
+    CREATE TABLE IF NOT EXISTS contributor_audit (
+      seq INTEGER PRIMARY KEY, owner TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, node TEXT
+    );
+    CREATE INDEX IF NOT EXISTS contributor_audit_owner ON contributor_audit(owner, kind, seq);
+    CREATE TABLE IF NOT EXISTS community_daily (
+      node TEXT NOT NULL, day TEXT NOT NULL, region TEXT NOT NULL, isp TEXT NOT NULL,
+      succeeded INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+      upstream INTEGER NOT NULL DEFAULT 0, downstream INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(node,day,region,isp)
+    );
+  `);
+  const nodeColumns = new Set(db.prepare("PRAGMA table_info(community_nodes)").all().map(column => column.name));
+  if (!nodeColumns.has("bandwidth_limit_mbps")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN bandwidth_limit_mbps INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!nodeColumns.has("created_at")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!nodeColumns.has("first_online_at")) {
+    db.exec("ALTER TABLE community_nodes ADD COLUMN first_online_at INTEGER");
+  }
+}
+
+function distance(a, b) {
+  if (!a || !b) return 20_000;
+  if ([a.lat, a.lon, b.lat, b.lon].every(Number.isFinite)) {
+    const rad = Math.PI / 180;
+    const h = Math.sin((a.lat - b.lat) * rad / 2) ** 2 +
+      Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin((a.lon - b.lon) * rad / 2) ** 2;
+    return 12_742 * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+  if (a.region && a.region === b.region) return 0;
+  return a.country === b.country ? 2_000 : 15_000;
+}
+
+function carrier(name) {
+  if (/chinanet|china telecom|cn telecom|电信/i.test(name)) return "中国电信";
+  if (/cmnet|china mobile|chinamobile|移动/i.test(name)) return "中国移动";
+  if (/china unicom|chinaunicom|unicom|联通/i.test(name)) return "中国联通";
+  return name;
+}
+
+const comparableRegion = name => name?.replace(/(?:省|市|(?:壮族|回族|维吾尔)?自治区)$/, "");
+
+function networkMapGroups(data, owner) {
+  const groups = new Map();
+  for (const { row, geo, available } of data) {
+    if (row.owner === owner) continue;
+    const { country = "", region = "", city = "" } = geo;
+    const key = JSON.stringify([country, region, city]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { location: { country, region, city, latitude: null, longitude: null }, total: 0, available: 0 };
+      groups.set(key, group);
+    }
+    if (group.location.latitude === null && Number.isFinite(geo.lat) && Number.isFinite(geo.lon)) {
+      group.location.latitude = Math.round(geo.lat);
+      group.location.longitude = Math.round(geo.lon);
+    }
+    group.total++;
+    group.available += Number(available);
+  }
+  return [...groups.values()];
+}
+
+function isSafeProbeHost(rawHostname) {
+  const host = String(rawHostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    return false;
+  }
+  const mapped = ipv4(host);
+  const family = isIP(mapped);
+  if (family === 4) {
+    const [a, b, c] = mapped.split(".").map(Number);
+    return a > 0 && a < 224 && a !== 10 && a !== 127 &&
+      !(a === 100 && b >= 64 && b <= 127) && !(a === 169 && b === 254) &&
+      !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && [0, 168].includes(b)) &&
+      !(a === 192 && b === 88 && c === 99) && !(a === 198 && [18, 19].includes(b)) &&
+      !(a === 198 && b === 51 && c === 100) && !(a === 203 && b === 0 && c === 113);
+  }
+  if (family === 6) {
+    if (mapped === "::" || mapped === "::1") return false;
+    if (/^(?:fc|fd|fe[89ab]|ff)/i.test(mapped)) return false;
+    return true;
+  }
+  return true;
+}
+
+export class CommunityRelay {
+  constructor(db, { city, asn, probe, probes = [], maskKey = secret(), clock = Date.now } = {}) {
+    this.db = db;
+    this.city = city;
+    this.asn = asn;
+    this.clock = clock;
+    this.probe = probe ?? checkReachability;
+    this.probes = probes;
+    this.maskKey = maskKey;
+    this.nodes = new Map();
+    this.routes = new Map();
+    this.inFlight = new Map();
+    this.waiting = new Map();
+    this.accountLimits = new RelayAccountLimits();
+    this.quotaFenceUntil = 0;
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024, perMessageDeflate: false });
+    openCommunitySchema(db);
+  }
+
+  static async open(db, env) {
+    const [city, asn] = await Promise.all([
+      env.RELAY_GEO_CITY_DB && maxmind.open(env.RELAY_GEO_CITY_DB),
+      env.RELAY_GEO_ASN_DB && maxmind.open(env.RELAY_GEO_ASN_DB)
+    ]);
+    const probes = JSON.parse(env.RELAY_SPEED_PROBES || "[]");
+    if (!Array.isArray(probes) || probes.length > 16 || probes.some(item => {
+      const url = new URL(item.url);
+      return url.protocol !== "https:" || url.username || url.password ||
+        !isSafeProbeHost(url.hostname) ||
+        url.hostname === new URL(env.PUBLIC_ORIGIN || "https://osmium.fufu.skin").hostname ||
+        typeof item.region !== "string" || !item.region || typeof item.isp !== "string" || !item.isp;
+    })) throw new Error("Invalid RELAY_SPEED_PROBES configuration");
+    if (probes.length && (!city || !asn)) throw new Error("Community relay requires both City and ASN GeoIP databases");
+    const relay = new CommunityRelay(db, { city, asn, probes,
+      maskKey: env.APP_SECRET?.length >= 32 ? env.APP_SECRET : secret() });
+    relay.quotaFenceUntil = relay.clock() + relayLeaseMs;
+    relay.timer = setInterval(() => {
+      try { relay.tick(); } catch { console.error("[community-relay] Maintenance failed"); }
+    }, 500).unref();
+    return relay;
+  }
+
+  geo(ip) {
+    if (!isIP(ipv4(ip))) return {};
+    const city = this.city?.get(ipv4(ip));
+    const asn = this.asn?.get(ipv4(ip));
+    const names = city?.subdivisions?.[0]?.names;
+    return {
+      country: city?.country?.iso_code ?? "",
+      region: names?.["zh-CN"] ?? names?.en ?? city?.country?.iso_code ?? "",
+      city: city?.city?.names?.["zh-CN"] ?? city?.city?.names?.en ?? "",
+      accuracyKm: city?.location?.accuracy_radius,
+      isp: carrier(asn?.autonomous_system_organization ?? ""),
+      lat: city?.location?.latitude, lon: city?.location?.longitude
+    };
+  }
+
+  audit(owner, kind, node = null) {
+    this.db.prepare("INSERT INTO contributor_audit(owner,at,kind,node) VALUES(?,?,?,?)")
+      .run(owner, this.clock(), kind, node);
+    this.db.prepare(`DELETE FROM contributor_audit WHERE owner=? AND kind=? AND seq <
+      COALESCE((SELECT seq FROM contributor_audit WHERE owner=? AND kind=? ORDER BY seq DESC LIMIT 1 OFFSET 999),0)`)
+      .run(owner, kind, owner, kind);
+  }
+
+  remove(owner, id) {
+    if (!this.db.prepare("DELETE FROM community_nodes WHERE owner=? AND id=?").run(owner, id).changes) return false;
+    const state = this.nodes.get(id);
+    if (state) {
+      this.offline(state, this.clock(), false);
+      state.ws.terminate();
+      this.nodes.delete(id);
+    }
+    this.audit(owner, "node_removed", id);
+    this.drainQueue();
+    return true;
+  }
+
+  send(state, message) {
+    if (state.ws.readyState !== WebSocket.OPEN || state.ws.bufferedAmount > 128 * 1024) return false;
+    try {
+      state.ws.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  record(node, geo, succeeded, failed, input = 0, output = 0) {
+    if (!(succeeded || failed || input || output)) return;
+    this.db.prepare(`INSERT INTO community_daily VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT DO UPDATE SET succeeded=succeeded+excluded.succeeded, failed=failed+excluded.failed,
+      upstream=upstream+excluded.upstream, downstream=downstream+excluded.downstream`)
+      .run(node, chinaDate(this.clock()), geo.traffic ? "" : geo.region || "未知",
+        geo.traffic ? "" : geo.isp || "未知", succeeded, failed, input, output);
+  }
+
+  score(state, clientGeo, hostGeo) {
+    const sameRegion = result => clientGeo.region && comparableRegion(result.region) === comparableRegion(clientGeo.region);
+    const path = state.speed.find(result => sameRegion(result) && clientGeo.isp && carrier(result.isp) === clientGeo.isp) ??
+      state.speed.find(sameRegion) ??
+      state.speed.slice().sort((a, b) => a.latencyMs - b.latencyMs)[0];
+    const bandwidth = Math.min(path.mbps, state.node.bandwidth_limit_mbps || Infinity);
+    const capacity = Math.max(1, Math.floor(bandwidth / 16));
+    const load = Math.max((state.sessions.size + state.reservations.size) / capacity,
+      state.metrics.outBps / Math.max(1, bandwidth * 1_000_000) || 0);
+    const sameCarrier = clientGeo.isp && state.geo.isp === clientGeo.isp;
+    return distance(clientGeo, state.geo) / 12 + distance(hostGeo, state.geo) / 60 +
+      path.latencyMs + 350 * load - (sameCarrier ? 30 : 0);
+  }
+
+  bandwidthSettings() {
+    this.pruneUnconnectedNodes(this.clock());
+    return {
+      queueCount: new Set(Array.from(this.waiting.values(), route => route.sid)).size,
+      nodes: this.db.prepare("SELECT id, name, bandwidth_limit_mbps AS limitMbps FROM community_nodes ORDER BY name_key").all()
+        .map(node => {
+          const state = this.nodes.get(node.id);
+          const online = !!state && this.available(state, this.clock());
+          return { ...node, online, applied: online && state.appliedLimitMbps === node.limitMbps,
+            outBps: online ? state.metrics.outBps ?? 0 : 0 };
+        })
+    };
+  }
+
+  setBandwidthLimit(id, limitMbps, owner = null) {
+    if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id) ||
+        !Number.isSafeInteger(limitMbps) || limitMbps < 0 || limitMbps > 100_000) return 400;
+    const node = this.db.prepare("SELECT owner, bandwidth_limit_mbps FROM community_nodes WHERE id=?").get(id);
+    if (!node || owner !== null && node.owner !== owner) return 404;
+    if (node.bandwidth_limit_mbps === limitMbps) return 200;
+    this.db.prepare("UPDATE community_nodes SET bandwidth_limit_mbps=? WHERE id=?").run(limitMbps, id);
+    this.audit(node.owner, "bandwidth_limit_changed", id);
+    const state = this.nodes.get(id);
+    if (state) {
+      state.node.bandwidth_limit_mbps = limitMbps;
+      if (state.ws.readyState === WebSocket.OPEN) {
+        if (state.bandwidthSupported) {
+          state.bandwidthSentAt = this.clock();
+          if (!this.send(state, { type: "bandwidth_limit", limitMbps })) state.ws.terminate();
+        } else if (limitMbps) {
+          this.offline(state, this.clock(), false);
+          state.ws.terminate();
+        }
+      }
+    }
+    this.drainQueue();
+    return 200;
+  }
+
+  nodeCapacity(state) {
+    const measured = state.speed.reduce((max, probe) => Math.max(max, probe.mbps), 0) * 1_000_000;
+    const configured = state.node.bandwidth_limit_mbps * 1_000_000;
+    return Math.min(configured || Infinity, measured || Infinity);
+  }
+
+  admission(state, channel) {
+    const capacity = this.nodeCapacity(state);
+    const estimate = kind => Math.min(requestedBandwidth[kind], capacity * (kind === "video" ? 0.75 : 1));
+    const committed = Array.from(state.sessions).reduce((sum, id) =>
+      sum + estimate(this.routes.get(id)?.channel ?? "video"), 0);
+    const reserved = Array.from(state.reservationChannels.values()).reduce((sum, kind) => sum + estimate(kind), 0);
+    const measuredLoad = state.sessions.size ? state.metrics.outBps || 0 : 0;
+    const load = Math.max(committed, measuredLoad) + reserved;
+    return (!state.bandwidthSupported || state.appliedLimitMbps === state.node.bandwidth_limit_mbps) &&
+      load + estimate(channel) <= capacity;
+  }
+
+  budget(route, state) {
+    if (this.clock() < this.quotaFenceUntil || !this.admission(state, route.channel)) return 0;
+    return this.accountLimits.budget(route, this.nodeCapacity(state));
+  }
+
+  quotaHeartbeat(state, seq) {
+    const grants = [...state.quotaGrants].filter(grant => !grant.retired && grant.ws === state.ws);
+    const capacity = this.nodeCapacity(state);
+    const committed = grants.reduce((sum, grant) => sum + grant.hardBps, 0);
+    const utilization = (state.metrics.outBps || 0) / capacity;
+    const pressure = state.quotaPressure ?? 1;
+    state.quotaPressure = utilization >= .96 ? Math.max(.65, pressure * .94) :
+      utilization <= .80 ? Math.min(1, pressure + .04) : pressure;
+    const factor = Math.min(1, capacity / Math.max(1, committed)) * state.quotaPressure;
+    const quotas = grants.map(grant => {
+      const target = Math.max(8_000, Math.floor(grant.hardBps * factor));
+      const bps = Math.min(grant.hardBps, target < grant.bps ? target : Math.min(target, grant.bps * 1.12));
+      return { grant, bps: Math.floor(bps) };
+    });
+    if (!this.send(state, { type: "heartbeat_ack", seq, quotas: quotas.map(({ grant, bps }) => [grant.id, bps]) })) return;
+    for (const { grant, bps } of quotas) {
+      grant.until = state.last + relayLeaseMs;
+      const priorKbps = this.videoKbps(grant);
+      grant.bps = bps;
+      const currentKbps = this.videoKbps(grant);
+      if (grant.route.grant === grant && currentKbps !== priorKbps) grant.route.notifyQuota?.(grant.id, currentKbps);
+    }
+  }
+
+  videoKbps(grant) {
+    return grant.route.channel === "video" ? Math.max(1, Math.floor(grant.bps * .84 / 1000)) : 0;
+  }
+
+  releaseRoute(route) {
+    if (this.routes.delete(route.id)) this.accountLimits.hold(route.accounts, route.sid, -1);
+  }
+
+  request({ sid, channel, clientIp, hostIp, user, hostUser, webController = false, deliver, notifyQueue, notifyQuota }) {
+    const id = `${sid}:${channel}`;
+    const existing = this.routes.get(id);
+    if (existing) {
+      existing.deliver = deliver;
+      existing.notifyQuota = notifyQuota;
+      if (notifyQueue) existing.notifyQueue = notifyQueue;
+      if (existing.status === "offered") deliver(existing);
+      if (existing.status === "queued" && notifyQueue) notifyQueue(existing.queueStatus);
+      return;
+    }
+    const accounts = [...new Set([user, hostUser].filter(Boolean))];
+    if (!user || !this.accountLimits.canOpen(accounts, sid)) return deliver(null, "account_limit");
+    const route = { id, sid, channel, user, accounts, webController, clientGeo: this.geo(clientIp), hostGeo: this.geo(hostIp),
+      deliver, notifyQueue, notifyQuota, tried: new Set() };
+    this.accountLimits.hold(accounts, sid, 1);
+    this.routes.set(id, route);
+    if (notifyQueue && this.waiting.size && this.candidates(route).length) {
+      this.enqueue(route);
+      this.drainQueue();
+    } else {
+      this.assign(route);
+    }
+  }
+
+  enqueue(route) {
+    route.status = "queued";
+    route.queueDeadline ??= this.clock() + queueLifetimeMs;
+    if (this.waiting.size >= queueLimit || route.queueDeadline <= this.clock()) return this.finishUnavailable(route);
+    this.waiting.set(route.id, route);
+    this.notifyQueue();
+  }
+
+  notifyQueue() {
+    const sessions = [...new Set(Array.from(this.waiting.values(), route => route.sid))];
+    const positions = new Map(sessions.map((sid, index) => [sid, index + 1]));
+    for (const route of this.waiting.values()) {
+      const position = positions.get(route.sid);
+      const total = sessions.length;
+      if (position === route.queueStatus?.position && total === route.queueStatus.total) continue;
+      route.queueStatus = { position, total };
+      route.notifyQueue(route.queueStatus);
+    }
+  }
+
+  drainQueue() {
+    for (const route of this.waiting.values()) {
+      const candidates = this.candidates(route);
+      if (route.queueDeadline <= this.clock() || !candidates.length) {
+        this.finishUnavailable(route);
+      } else if (candidates.some(node => this.canReserveRoute(node) && this.budget(route, node))) {
+        this.waiting.delete(route.id);
+        void this.assign(route);
+      }
+    }
+    this.notifyQueue();
+  }
+
+  finishUnavailable(route) {
+    this.waiting.delete(route.id);
+    if (!route.tried.size) this.record("", route.clientGeo, 0, 1);
+    this.drop(route);
+    this.releaseRoute(route);
+    route.deliver(null);
+  }
+
+  pending(sid) {
+    return ["video", "audio"].some(channel =>
+      ["assigning", "queued", "offered"].includes(this.routes.get(`${sid}:${channel}`)?.status));
+  }
+
+  async assign(route) {
+    route.status = "assigning";
+    const deadline = performance.now() + 9000;
+    try {
+      for (const state of this.candidates(route)) {
+        if (this.routes.get(route.id) !== route) return;
+        if (performance.now() >= deadline) break;
+        if (!this.canReserveRoute(state)) continue;
+        const hardBps = this.budget(route, state);
+        if (!hardBps) continue;
+        route.tried.add(state.node.id);
+        const { routeId, expires, tokens, relayCredentials } = this.reserveCredentials(state, route);
+        state.reservations.add(routeId);
+        state.reservationChannels.set(routeId, route.channel);
+        route.pendingId = routeId;
+        const grant = this.accountLimits.reserve(route, state, routeId, hardBps, this.clock());
+        let proofs;
+        try {
+          proofs = await new Promise(resolve => {
+            const finish = success => {
+              clearTimeout(timer);
+              this.inFlight.delete(routeId);
+              resolve(success);
+            };
+            const timer = setTimeout(() => finish(false), 1_800);
+            this.inFlight.set(routeId, { ws: state.ws, finish });
+            if (this.send(state, { type: "prepare", routeId, key: route.id, sid: route.sid, channel: route.channel,
+              expires, hardBps, quotaSeq: state.lastSeq, webController: route.webController, ...relayCredentials })) {
+              grant.until = state.last + relayLeaseMs;
+            } else finish(false);
+          });
+        } finally {
+          state.reservations.delete(routeId);
+          state.reservationChannels.delete(routeId);
+          route.pendingId = null;
+        }
+        const saturated = proofs && !this.admission(state, route.channel);
+        if (!proofs || saturated || !this.available(state, this.clock()) || this.routes.get(route.id) !== route) {
+          this.accountLimits.retire(grant);
+          this.send(state, { type: "revoke", routeId });
+          if (state.probeRoute === routeId) state.probeRoute = null;
+          if (!proofs && this.routes.get(route.id) === route) this.observe({ ...route, node: state }, false);
+          if (saturated) route.tried.delete(state.node.id);
+          continue;
+        }
+        const path = `wss://${state.node.ip}:${state.node.user_port}/${route.channel === "audio" ? "relay-audio" : "relay"}`;
+        Object.assign(route, { routeId, path, expires, tokens, proofs, node: state, grant,
+          authorized: new Set(), authReplies: new Map(), ready: new Set(), status: "offered" });
+        state.sessions.add(route.id);
+        route.deliver(route);
+        return;
+      }
+    } catch { console.error("[community-relay] Route allocation failed"); }
+    if (this.routes.get(route.id) !== route) return;
+    const candidates = this.candidates(route);
+    if (route.notifyQueue && candidates.length && !candidates.some(node => this.budget(route, node))) {
+      this.enqueue(route);
+    } else {
+      this.finishUnavailable(route);
+    }
+  }
+
+  releaseProbe(route) {
+    if (route.node?.probeRoute === route.routeId) route.node.probeRoute = null;
+  }
+
+  drop(route) {
+    if (!route.node) return;
+    for (const respond of route.authReplies.values()) respond(false);
+    route.authReplies.clear();
+    route.node.sessions.delete(route.id);
+    this.accountLimits.retire(route.grant);
+    this.send(route.node, { type: "revoke", routeId: route.routeId });
+    this.releaseProbe(route);
+    route.node = null;
+    route.tokens = null;
+    route.proofs = null;
+    route.grant = null;
+  }
+
+  fail(route, observe) {
+    if (!["offered", "active"].includes(route.status)) return;
+    if (observe) this.observe(route, false);
+    else this.record(route.node.node.id, route.clientGeo, 0, 1);
+    route.tried.add(route.node.node.id);
+    this.drop(route);
+    this.assign(route);
+  }
+
+  close(sid) {
+    for (const channel of ["video", "audio"]) {
+      const id = `${sid}:${channel}`, route = this.routes.get(id);
+      if (!route) continue;
+      this.releaseRoute(route);
+      this.waiting.delete(id);
+      this.inFlight.get(route.pendingId)?.finish(false);
+      this.drop(route);
+    }
+    this.drainQueue();
+  }
+
+  rejectPending() {
+    for (const route of this.routes.values()) {
+      if (route.status === "active") continue;
+      this.inFlight.get(route.pendingId)?.finish(false);
+      this.finishUnavailable(route);
+    }
+  }
+
+  snapshot(owner) {
+    const now = this.clock(), day = chinaDate(now);
+    this.pruneUnconnectedNodes(now);
+    const summarize = state => {
+      const live = state?.online && state.ws.readyState === WebSocket.OPEN && now - state.last < HEARTBEAT_TIMEOUT;
+      const available = state ? this.available(state, now) && state.quality === "normal" : false;
+      const health = !live ? "offline" : !state.speedReady ? "testing" : available ? "available" : "unavailable";
+      const { activeUsers = 0, inBps = 0, outBps = 0, dailyUsers = 0, monthlyUsers = 0, pingMs = 0 } = state?.metrics ?? {};
+      const rates = state?.speed?.map(result => result.mbps).sort((a, b) => a - b) ?? [];
+      const typicalMbps = rates[Math.floor((rates.length - 1) / 2)] ?? 0;
+      const tier = !typicalMbps ? null : typicalMbps >= 200 ? "high" : typicalMbps >= 50 ? "standard" : "entry";
+      return { available, health, activeUsers: live ? activeUsers : 0, inBps: live ? inBps : 0,
+        outBps: live ? outBps : 0, dailyUsers, monthlyUsers, pingMs: live ? pingMs : null, tier };
+    };
+    const rows = this.db.prepare("SELECT id,owner,name,ip,management_port,user_port,bandwidth_limit_mbps,created_at,first_online_at FROM community_nodes").all();
+    const data = rows.map(row => {
+      const state = this.nodes.get(row.id);
+      return { row, state, geo: state?.geo ?? this.geo(row.ip), ...summarize(state) };
+    });
+    const totals = data.reduce((acc, node) => {
+      acc[node.available ? "available" : "unavailable"]++;
+      acc.inBps += node.inBps;
+      acc.outBps += node.outBps;
+      return acc;
+    }, { available: 0, unavailable: 0, inBps: 0, outBps: 0 });
+    totals.activeUsers = new Set([...this.routes.values()].filter(route => route.status === "active").map(route => route.user)).size;
+    const dayTotals = this.db.prepare(`SELECT COALESCE(sum(upstream),0) AS ingress,
+      COALESCE(sum(downstream),0) AS egress, COALESCE(sum(succeeded),0) AS succeeded,
+      COALESCE(sum(failed),0) AS failed FROM community_daily WHERE day=?`).get(day);
+    const by = field => this.db.prepare(`SELECT ${field} AS name, sum(succeeded) AS succeeded, sum(failed) AS failed
+      FROM community_daily WHERE day=? AND ${field}<>'' GROUP BY ${field} ORDER BY name`).all(day);
+    const publicNodes = data.map(({ row, geo, available, tier, activeUsers, inBps, outBps }) =>
+      ({ label: this.displayNodeId(row.id), region: geo.region || "未知",
+        isp: geo.isp || "未知", available, tier, activeUsers, inBps, outBps }));
+    let nodes, mapGroups;
+    if (owner) {
+      const daily = new Map(this.db.prepare(`SELECT d.node, sum(d.succeeded) AS succeeded, sum(d.failed) AS failed,
+        sum(d.upstream) AS ingress, sum(d.downstream) AS egress FROM community_daily d
+        INNER JOIN community_nodes n ON n.id=d.node WHERE d.day=? AND n.owner=? GROUP BY d.node`)
+        .all(day, owner).map(row => [row.node, row]));
+      nodes = data.filter(entry => entry.row.owner === owner).map(({ row, state, geo, ...metrics }) => ({
+        id: row.id, name: row.name, ip: row.ip, managementPort: row.management_port, userPort: row.user_port,
+        limitMbps: row.bandwidth_limit_mbps,
+        createdAt: row.created_at || 0,
+        firstOnlineAt: row.first_online_at || null,
+        unconnectedExpiresAt: row.created_at > 0 && !row.first_online_at ? row.created_at + UNCONNECTED_NODE_TTL : null,
+        location: this.nodeLocation(geo),
+        speed: state?.speed ?? [], ...metrics, today: daily.get(row.id) ?? { succeeded: 0, failed: 0, ingress: 0, egress: 0 }
+      }));
+      mapGroups = networkMapGroups(data, owner);
+    }
+    const geoAttribution = [this.city, this.asn].some(db => /^db-?ip\b/i.test(db?.metadata?.databaseType ?? "")) ? "db-ip" : null;
+    return { totals: { ...totals, ...dayTotals }, regions: by("region"), networks: by("isp"), publicNodes, nodes, mapGroups, geoAttribution };
+  }
+
+  nodeLocation(geo) {
+    return { country: geo.country || "", region: geo.region || "", city: geo.city || "",
+      latitude: Number.isFinite(geo.lat) ? geo.lat : null, longitude: Number.isFinite(geo.lon) ? geo.lon : null,
+      accuracyKm: Number.isFinite(geo.accuracyKm) ? geo.accuracyKm : null };
+  }
+
+  shutdown() {
+    clearInterval(this.timer);
+    for (const ws of this.wss.clients) ws.terminate();
+    this.wss.close();
+  }
+}
+
+const { helpers, methods } = createRelaySecurity({
+  WebSocket,
+  chinaDate,
+  createHash,
+  createHmac,
+  createPublicKey,
+  https,
+  ipv4,
+  isIP,
+  randomBytes,
+  randomUUID,
+  roles,
+  timingSafeEqual
+});
+const {
+  HEARTBEAT_TIMEOUT,
+  UNCONNECTED_NODE_TTL,
+  checkReachability,
+  digest,
+  isPublicIPv4,
+  secret,
+  validRelayPublicKey
+} = helpers;
+Object.defineProperties(CommunityRelay.prototype, Object.fromEntries(
+  Object.entries(methods).map(([name, value]) => [name, { value, configurable: true, writable: true }])
+));
+export { UNCONNECTED_NODE_TTL, secret, digest, validRelayPublicKey, isPublicIPv4 };
