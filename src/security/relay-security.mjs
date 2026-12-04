@@ -16,8 +16,6 @@ export function createRelaySecurity(dependencies) {
 
   const HEARTBEAT_TIMEOUT = 10_000;
 
-  const RECOVERY_WINDOW = 600_000;
-
   const ROTATION_INTERVAL = 30 * 86_400_000;
 
   const ROUTE_TIMEOUT = 22_000;
@@ -104,8 +102,7 @@ export function createRelaySecurity(dependencies) {
 
   const methods = {
     canReserveRoute(state) {
-      return this.available(state, this.clock()) && state.sessions.size + state.reservations.size < 500 &&
-        (state.quality === "normal" || !state.probeRoute);
+      return this.available(state, this.clock()) && state.sessions.size + state.reservations.size < 500;
     },
 
     reserveCredentials(state, route) {
@@ -115,10 +112,6 @@ export function createRelaySecurity(dependencies) {
       const period = chinaDate(now);
       const pseudonym = window => createHmac("sha256", this.maskKey)
         .update(JSON.stringify([state.node.id, window, route.user])).digest("hex");
-      if (state.quality !== "normal") {
-        if (now - state.qualityAt < RECOVERY_WINDOW) state.earlyProbe = true;
-        state.probeRoute = routeId;
-      }
       return {
         routeId, tokens, expires: now + ROUTE_TIMEOUT,
         relayCredentials: {
@@ -148,7 +141,7 @@ export function createRelaySecurity(dependencies) {
         const del = this.db.prepare("DELETE FROM community_nodes WHERE id=? AND first_online_at IS NULL").run(row.id);
         if (!del.changes) continue;
         if (state) {
-          this.offline(state, now, false);
+          this.offline(state);
           state.ws.terminate();
           this.nodes.delete(row.id);
         }
@@ -225,15 +218,13 @@ export function createRelaySecurity(dependencies) {
     register(node, ws, previous, bandwidthSupported = false, browserRelay = false) {
       const now = this.clock();
       const state = previous ?? {
-        node, outages: [], online: false, quarantined: false, stableSince: now,
-        quality: "normal", qualityAt: now, samples: [], sessions: new Set(), reservations: new Set(),
-        reservationChannels: new Map(), quotaGrants: new Set(), metrics: {},
+        node, online: false, sessions: new Set(), reservations: new Set(),
+        quotaGrants: new Set(), metrics: {},
         geo: this.geo(node.ip)
       };
       Object.assign(state, { node, ws, last: now, verified: false, speedReady: false, speed: [],
         rotation: node.pending ? state.rotation : null, lastSeq: -1,
-        browserRelay, bandwidthSupported, appliedLimitMbps: bandwidthSupported ? null : 0, bandwidthSentAt: null,
-        stableSince: previous?.online ? state.stableSince : now });
+        browserRelay, bandwidthSupported, appliedLimitMbps: bandwidthSupported ? null : 0, bandwidthSentAt: null });
       this.nodes.set(node.id, state);
       const nonce = secret(), proof = secret();
       const deadline = setTimeout(() => { if (!state.verified && state.ws === ws) ws.terminate(); }, 15_000).unref();
@@ -241,6 +232,9 @@ export function createRelaySecurity(dependencies) {
       ws.on("close", () => {
         clearTimeout(deadline);
         for (const pending of this.inFlight.values()) if (pending.ws === ws) pending.finish(false);
+        if (!this.stopping && state.ws === ws && state.online) {
+          try { this.offline(state); } catch { console.error("[community-relay] Node disconnect handling failed"); }
+        }
       });
       let verifying = false;
       let msgWindowUntil = 0;
@@ -283,12 +277,11 @@ export function createRelaySecurity(dependencies) {
       const now = this.clock();
       if (msg.type === "heartbeat" && Number.isSafeInteger(msg.seq) && msg.seq > state.lastSeq &&
           (now - state.last >= 400 || state.lastSeq < 0)) {
-        if (state.online && now - state.last >= HEARTBEAT_TIMEOUT) this.offline(state, now);
+        if (state.online && now - state.last >= HEARTBEAT_TIMEOUT) this.offline(state);
         state.last = now;
         state.lastSeq = msg.seq;
         if (!state.online) {
           state.online = true;
-          state.stableSince = now;
           if (!state.node.first_online_at) {
             state.node.first_online_at = now;
             this.db.prepare("UPDATE community_nodes SET first_online_at=? WHERE id=? AND first_online_at IS NULL").run(now, state.node.id);
@@ -341,7 +334,7 @@ export function createRelaySecurity(dependencies) {
         const present = new Set(msg.routes.slice(0, 5000));
         for (const id of state.sessions) {
           const route = this.routes.get(id);
-          if (route && !present.has(route.routeId)) this.fail(route, false);
+          if (route && !present.has(route.routeId)) this.fail(route);
         }
       } else if (msg.type === "rotated" && state.rotation &&
           msg.rotationId === state.rotation.id && msg.ok === true) {
@@ -354,23 +347,17 @@ export function createRelaySecurity(dependencies) {
       }
     },
 
-    offline(state, now, count = true) {
+    offline(state) {
       if (state.online) this.audit(state.node.owner, "offline", state.node.id);
       state.online = false;
-      state.stableSince = now;
-      if (count) {
-        state.outages = state.outages.filter(t => now - t < RECOVERY_WINDOW);
-        state.outages.push(now);
-        if (state.outages.length >= 5) state.quarantined = true;
-      }
       for (const id of state.sessions) {
         const route = this.routes.get(id);
-        if (route) this.fail(route, false);
+        if (route) this.fail(route);
       }
     },
 
     available(state, now) {
-      return state.online && state.verified && state.speedReady && !state.quarantined &&
+      return state.online && state.verified &&
         now - state.last < HEARTBEAT_TIMEOUT && state.ws.readyState === WebSocket.OPEN;
     },
 
@@ -384,16 +371,12 @@ export function createRelaySecurity(dependencies) {
       for (const state of this.nodes.values()) {
         if (state.bandwidthSentAt !== null && now - state.bandwidthSentAt >= 4000 &&
             state.ws.readyState === WebSocket.OPEN) {
-          this.offline(state, now, false);
+          this.offline(state);
           state.ws.terminate();
         }
         if (state.online && now - state.last >= HEARTBEAT_TIMEOUT) {
-          this.offline(state, now);
+          this.offline(state);
           state.ws.terminate();
-        }
-        if (state.quarantined && state.online && now - state.stableSince >= RECOVERY_WINDOW) {
-          state.quarantined = false;
-          state.outages = [];
         }
         if (this.available(state, now) && now - state.node.rotated >= ROTATION_INTERVAL &&
             (!state.rotation || now - state.rotation.at > 60_000)) {
@@ -409,53 +392,17 @@ export function createRelaySecurity(dependencies) {
         }
       }
       for (const route of this.routes.values()) {
-        if (route.status === "offered" && now >= route.expires) this.fail(route, true);
+        if (route.status === "offered" && now >= route.expires) this.fail(route);
       }
       this.drainQueue();
     },
 
     candidates(route) {
       const now = this.clock();
-      const candidates = [...this.nodes.values()].filter(state => this.available(state, now) &&
+      return [...this.nodes.values()].filter(state => this.available(state, now) &&
         (!route.webController || state.browserRelay) &&
-        !route.tried.has(state.node.id) && state.sessions.size + state.reservations.size < 500);
-      const sort = (a, b) => this.score(a, route.clientGeo, route.hostGeo) - this.score(b, route.clientGeo, route.hostGeo);
-      const normal = candidates.filter(state => state.quality === "normal").sort(sort);
-      const sample = parseInt(createHmac("sha256", this.maskKey).update(route.sid).digest("hex").slice(0, 8), 16) % 100;
-      const canaries = candidates.filter(state => !state.probeRoute &&
-        ((state.quality === "limited" && (now - state.qualityAt >= RECOVERY_WINDOW || sample < 1 && !state.earlyProbe)) ||
-        (state.quality === "recovering" && sample < Math.min(75, 5 * 2 ** state.recoverySuccess))))
-        .sort(sort);
-      return [...canaries, ...normal];
-    },
-
-    observe(route, success) {
-      const state = route.node;
-      const now = this.clock();
-      this.record(state.node.id, route.clientGeo, Number(success), Number(!success));
-      state.samples = state.samples.filter(sample => now - sample.at < RECOVERY_WINDOW && sample.sid !== route.sid);
-      state.samples.push({ at: now, sid: route.sid, success });
-      if (state.quality !== "normal") {
-        if (!success) {
-          state.quality = "limited";
-          state.qualityAt = now;
-          state.earlyProbe = true;
-        } else if (state.quality === "limited") {
-          state.quality = "recovering";
-          state.recoverySuccess = 0;
-        } else if (++state.recoverySuccess >= 5) {
-          state.quality = "normal";
-          state.samples = [];
-          state.earlyProbe = false;
-        }
-        return;
-      }
-      const failures = state.samples.filter(sample => !sample.success).length;
-      if (failures >= 5 && failures * 3 >= state.samples.length) {
-        state.quality = "limited";
-        state.qualityAt = now;
-        state.earlyProbe = false;
-      }
+        route.tried.get(state.node.id) !== state.ws)
+        .sort((a, b) => this.score(a, route.clientGeo, route.hostGeo) - this.score(b, route.clientGeo, route.hostGeo));
     },
 
     verifyProof(sid, channel, routeId, role, proof, reply) {
@@ -469,7 +416,7 @@ export function createRelaySecurity(dependencies) {
       route.authorized.add(role);
       if (route.authorized.size < roles.length) return;
       if (!this.send(route.node, { type: "authorize", routeId })) {
-        this.fail(route, false);
+        this.fail(route);
         return;
       }
       for (const respond of route.authReplies.values()) respond(true);
@@ -480,14 +427,13 @@ export function createRelaySecurity(dependencies) {
       const route = this.routes.get(`${sid}:${channel}`);
       if (!route || route.routeId !== routeId || !["offered", "active"].includes(route.status)) return;
       if (status === "failed") {
-        this.fail(route, true);
+        this.fail(route);
       } else if (status === "ready" && route.status === "offered" && route.authorized.size === roles.length) {
         route.ready.add(role);
         if (route.ready.size === 2) {
           route.status = "active";
-          this.observe(route, true);
+          this.record(route.node.node.id, route.clientGeo, 1, 0);
           route.tried.clear();
-          this.releaseProbe(route);
         }
       }
     }

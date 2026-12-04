@@ -67,11 +67,13 @@ function draw(stats) {
     ["在线中转用户", number.format(t.activeUsers)], ["可用 / 不可用", `${t.available} / ${t.unavailable}`],
     ["实时入口", size(t.inBps, "bit/s")], ["实时出口", size(t.outBps, "bit/s")],
     ["今日中转流量", size(t.ingress + t.egress, "B")],
-    ["今日成功 / 失败", `${number.format(t.succeeded)} / ${number.format(t.failed)}`]
+    ["今日节点通道成功 / 失败", `${number.format(t.succeeded)} / ${number.format(t.failed)}`,
+      `未分配到节点 ${number.format(t.unassigned)}`]
   ];
-  get("totals").replaceChildren(...metrics.map(([name, value]) => {
+  get("totals").replaceChildren(...metrics.map(([name, value, detail]) => {
     const cell = make("div");
     cell.append(make("dt", name), make("dd", value));
+    if (detail) cell.append(make("dd", detail, "metric-detail"));
     return cell;
   }));
   table(get("public-nodes"), ["节点", "地区", "运营商", "等级", "状态", "用户", "入口", "出口"], stats.publicNodes.map(n =>
@@ -79,8 +81,8 @@ function draw(stats) {
       make("span", n.available ? health.available : health.unavailable, n.available ? "mark online" : "mark"),
       n.activeUsers, size(n.inBps, "bit/s"), size(n.outBps, "bit/s")]));
   for (const type of ["regions", "networks"]) {
-    table(get(type), [type === "regions" ? "地区" : "运营商", "成功", "失败"],
-      stats[type].map(n => [n.name, number.format(n.succeeded), number.format(n.failed)]));
+    table(get(type), [type === "regions" ? "地区" : "运营商", "通道成功", "通道失败", "未分配"],
+      stats[type].map(n => [n.name, number.format(n.succeeded), number.format(n.failed), number.format(n.unassigned)]));
   }
   if (!stats.nodes) return;
   refreshNodeMap(stats.nodes, stats.mapGroups);
@@ -89,9 +91,9 @@ function draw(stats) {
     card.append(make("h3", n.name), make("p", n.tier ? `${health[n.health]} · ${tiers[n.tier]}` : health[n.health],
       n.available ? "good" : "muted"),
       make("p", `${n.ip} · 管理 ${n.managementPort} · 用户 ${n.userPort}`),
-      make("p", `实时 ${n.activeUsers} · 今日 ${n.dailyUsers} · 本月 ${n.monthlyUsers}`),
+      make("p", `实时用户 ${n.activeUsers} · 今日用户 ${n.dailyUsers} · 本月用户 ${n.monthlyUsers}`),
       make("p", `入口 ${size(n.inBps, "bit/s")} · 出口 ${size(n.outBps, "bit/s")}`),
-      make("p", `今日成功 ${n.today.succeeded} · 失败 ${n.today.failed} · 流量 ${size(n.today.ingress + n.today.egress, "B")}`),
+      make("p", `今日通道成功 ${number.format(n.today.succeeded)} · 失败 ${number.format(n.today.failed)} · 流量 ${size(n.today.ingress + n.today.egress, "B")}`),
       make("p", n.pingMs === null ? n.id : `${n.id} · 主服务 RTT ${n.pingMs} ms`));
     if (n.speed.length) {
       const samples = make("ul");
